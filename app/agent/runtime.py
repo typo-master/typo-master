@@ -110,6 +110,18 @@ class TypeAgentRuntime:
         self._registry_lock = asyncio.Lock()
         self._registry = RuntimeRegistry()
 
+        # Claude Agent SDK runtime — drives chat via an agentic tool-use loop
+        # when agent.provider=claude_sdk. Falls back to legacy llm_client chat.
+        from src.agent_framework.claude_sdk_runtime import ClaudeSdkConfig, ClaudeSdkRuntime
+
+        self._claude_sdk_config = ClaudeSdkConfig.from_config(self._config)
+        self._claude_sdk = ClaudeSdkRuntime(self._claude_sdk_config)
+        # Tool registration is deferred to initialize(), once `self` is ready.
+        if self._claude_sdk.is_enabled():
+            logger.info(f"Claude SDK runtime enabled with model: {self._claude_sdk_config.model}")
+        else:
+            logger.info("Claude SDK runtime disabled; chat will use legacy llm_client")
+
     async def initialize(self) -> None:
         async with self._lock:
             if self._coordinator is not None:
@@ -123,6 +135,14 @@ class TypeAgentRuntime:
             await self._coordinator.initialize()
             self._registry.ensure_builtin_skills()
             self._registry.save()
+
+            # Register domain tools onto the Claude SDK runtime (self is the TypeAgentRuntime).
+            if self._claude_sdk.is_enabled():
+                from src.agent_framework.agent_tools import register_all
+
+                register_all(self._claude_sdk, self)
+                logger.info("Registered %d tools onto Claude SDK runtime", len(self._claude_sdk._tools))
+
             logger.info("TypeAgentRuntime initialized")
 
     async def shutdown(self) -> None:
@@ -402,10 +422,12 @@ class TypeAgentRuntime:
             "open_release_note_builder",
         }
         web3_skills = {
-            "web3_search_airdrop_projects",
+            "web3_search_opportunities",
             "web3_analyze_project",
             "web3_find_typo_opportunities",
             "web3_contribute_and_pr",
+            "web3_translate_pr",
+            "web3_find_issues",
             "web3_batch_farm",
         }
         secret_skills = {"scan_security_secrets", "open_secret_guard"}
@@ -712,252 +734,130 @@ class TypeAgentRuntime:
         }
 
     async def _execute_web3_skill(self, skill_name: str, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Execute Web3 airdrop-related skills."""
-        from src.web3_typo_hunter.discovery.repo_finder import RepoFinder
-        from src.web3_typo_hunter.scanner.typo_scanner import TypoScanner
-        from src.web3_typo_hunter.processor.pr_creator import PRCreator
-        from src.web3_typo_hunter.discovery.repo_manager import RepoManager
+        """Execute Web3 蹭 PR skills, all backed by the shared core 底座."""
+        from src.web3_typo_hunter.core import ContributionOrchestrator, GitHubClient
 
         github_token = os.getenv("GITHUB_TOKEN")
+        client = GitHubClient(token=github_token)
+        orch = ContributionOrchestrator(github_client=client)
 
         try:
-            if skill_name == "web3_search_airdrop_projects":
+            if skill_name == "web3_search_opportunities":
+                # 按易蹭度搜索并排序目标仓库（替代旧的空投搜索）
                 days = int(params.get("days", 30))
-                min_stars = int(params.get("min_stars", 100))
+                min_stars = int(params.get("min_stars", 50))
                 limit = int(params.get("limit", 10))
-
+                from src.web3_typo_hunter.discovery.repo_finder import RepoFinder
                 finder = RepoFinder(github_token)
-                projects_df = finder.find_potential_airdrop_projects(days, min_stars, limit)
-
-                # Convert DataFrame to list of dicts
-                projects = projects_df.to_dict('records') if not projects_df.empty else []
-
+                repos = finder.search_web3_repos(days=days, min_stars=min_stars, limit=limit)
+                scored = orch.find_opportunities(repos, top_n=limit)
                 return {
                     "success": True,
                     "mode": "web3_skill",
-                    "message": f"Found {len(projects)} potential airdrop projects",
-                    "result": {
-                        "total": len(projects),
-                        "projects": projects,
-                    },
+                    "message": f"Found {len(scored)} contribution-friendly repos",
+                    "result": {"total": len(scored), "projects": scored},
                 }
 
             if skill_name == "web3_analyze_project":
                 owner, repo = self._extract_owner_repo(params)
                 if not owner or not repo:
-                    return {
-                        "success": False,
-                        "mode": "web3_skill",
-                        "error": "owner and repo are required",
-                    }
-
-                finder = RepoFinder(github_token)
-                # Get basic repo info from GitHub API
-                from src.web3_typo_hunter.utils.github_api import GitHubAPI
-                github_api = GitHubAPI(github_token)
-                repo_info = github_api.get_repository(owner, repo)
-
-                if not repo_info:
-                    return {
-                        "success": False,
-                        "mode": "web3_skill",
-                        "error": f"Repository {owner}/{repo} not found",
-                    }
-
-                # Analyze contribution activity
-                analyzed = finder.analyze_repo_contribution(repo_info)
-
+                    return {"success": False, "mode": "web3_skill", "error": "owner and repo are required"}
+                cf = orch.scorer.score(owner, repo)
+                info = client.get_repository(owner, repo) or {}
                 return {
                     "success": True,
                     "mode": "web3_skill",
                     "message": f"Analyzed {owner}/{repo}",
                     "result": {
-                        "name": analyzed.get("name"),
-                        "full_name": analyzed.get("full_name"),
-                        "url": analyzed.get("html_url"),
-                        "stars": analyzed.get("stargazers_count"),
-                        "forks": analyzed.get("forks_count"),
-                        "airdrop_potential_score": analyzed.get("airdrop_potential_score", 0),
-                        "recent_prs": analyzed.get("recent_prs", 0),
-                        "recent_merged_prs": analyzed.get("recent_merged_prs", 0),
-                        "pr_acceptance_rate": analyzed.get("pr_acceptance_rate", 0),
-                        "description": analyzed.get("description"),
-                        "topics": analyzed.get("topics", []),
+                        "name": info.get("name"),
+                        "full_name": info.get("full_name"),
+                        "url": info.get("html_url"),
+                        "stars": info.get("stargazers_count"),
+                        "forks": info.get("forks_count"),
+                        **cf.as_dict(),
                     },
                 }
 
             if skill_name == "web3_find_typo_opportunities":
                 owner, repo = self._extract_owner_repo(params)
                 if not owner or not repo:
-                    return {
-                        "success": False,
-                        "mode": "web3_skill",
-                        "error": "owner and repo are required",
-                    }
-
-                auto_fix = bool(params.get("auto_fix", False))
-
-                # Clone repo
-                repo_manager = RepoManager()
-                clone_result = repo_manager.clone_repo(f"{owner}/{repo}")
-
-                if not clone_result.get("success"):
-                    return {
-                        "success": False,
-                        "mode": "web3_skill",
-                        "error": f"Failed to clone repo: {clone_result.get('error')}",
-                    }
-
-                repo_path = clone_result.get("path")
-
-                # Scan for typos
-                scanner = TypoScanner()
-                scan_results = scanner.scan_repository(repo_path)
-
-                typos_found = scan_results.get("typos", [])
-
-                result = {
-                    "success": True,
+                    return {"success": False, "mode": "web3_skill", "error": "owner and repo are required"}
+                create_pr = bool(params.get("create_pr", False))
+                res = await asyncio.get_event_loop().run_in_executor(
+                    None, lambda: orch.contribute_typo_pr(owner, repo, create_pr=create_pr)
+                )
+                return {
+                    "success": res.get("success", False),
                     "mode": "web3_skill",
-                    "message": f"Found {len(typos_found)} typos in {owner}/{repo}",
-                    "result": {
-                        "owner": owner,
-                        "repo": repo,
-                        "typos_count": len(typos_found),
-                        "typos": typos_found,
-                        "auto_fixed": False,
-                    },
+                    "message": f"Found {res.get('typos_found', 0)} typos in {owner}/{repo}",
+                    "result": {"owner": owner, "repo": repo, **res},
                 }
-
-                # Auto fix if requested
-                if auto_fix and typos_found:
-                    from src.web3_typo_hunter.scanner.typo_fixer import TypoFixer
-                    fixer = TypoFixer()
-                    fix_result = fixer.fix_typos(repo_path, typos_found)
-                    result["result"]["auto_fixed"] = fix_result.get("success", False)
-                    result["result"]["fixed_files"] = fix_result.get("fixed_files", [])
-
-                return result
 
             if skill_name == "web3_contribute_and_pr":
                 owner, repo = self._extract_owner_repo(params)
                 if not owner or not repo:
-                    return {
-                        "success": False,
-                        "mode": "web3_skill",
-                        "error": "owner and repo are required",
-                    }
-
+                    return {"success": False, "mode": "web3_skill", "error": "owner and repo are required"}
                 create_pr = bool(params.get("create_pr", True))
+                res = await asyncio.get_event_loop().run_in_executor(
+                    None, lambda: orch.contribute_typo_pr(owner, repo, create_pr=create_pr)
+                )
+                return {
+                    "success": res.get("success", False),
+                    "mode": "web3_skill",
+                    "message": f"PR created for {owner}/{repo}" if res.get("pr_created") else f"Typo scan done for {owner}/{repo}: {res.get('message', '')}",
+                    "result": {"owner": owner, "repo": repo, **res},
+                }
 
-                # Step 1: Find typos
-                finder_result = await self._execute_web3_skill("web3_find_typo_opportunities", {
-                    "owner": owner,
-                    "repo": repo,
-                    "auto_fix": True,
-                })
+            if skill_name == "web3_translate_pr":
+                owner, repo = self._extract_owner_repo(params)
+                if not owner or not repo:
+                    return {"success": False, "mode": "web3_skill", "error": "owner and repo are required"}
+                target_lang = str(params.get("target_lang", "zh"))
+                create_pr = bool(params.get("create_pr", True))
+                res = await asyncio.get_event_loop().run_in_executor(
+                    None, lambda: orch.contribute_translation_pr(owner, repo, target_lang=target_lang, create_pr=create_pr)
+                )
+                return {
+                    "success": res.get("success", False),
+                    "mode": "web3_skill",
+                    "message": f"Translation PR for {owner}/{repo}" if res.get("pr_created") else f"Translation done: {res.get('message', res.get('error', ''))}",
+                    "result": {"owner": owner, "repo": repo, **res},
+                }
 
-                if not finder_result.get("success"):
-                    return finder_result
-
-                typos_count = finder_result.get("result", {}).get("typos_count", 0)
-
-                if typos_count == 0:
-                    return {
-                        "success": True,
-                        "mode": "web3_skill",
-                        "message": f"No typos found in {owner}/{repo}, no PR needed",
-                        "result": {
-                            "owner": owner,
-                            "repo": repo,
-                            "pr_created": False,
-                            "reason": "No typos to fix",
-                        },
-                    }
-
-                # Step 2: Create PR if requested
-                if create_pr and github_token:
-                    pr_creator = PRCreator(github_token)
-                    repo_manager = RepoManager()
-
-                    # Prepare repo info for PR creation
-                    repo_info = {
-                        "full_name": f"{owner}/{repo}",
-                        "owner": owner,
-                        "repo": repo,
-                        "fixed_files": finder_result.get("result", {}).get("fixed_files", []),
-                        "branch_name": f"fix/typos-{datetime.now().strftime('%Y%m%d')}",
-                    }
-
-                    pr_result = pr_creator.prepare_and_create_pr(repo_info)
-
-                    return {
-                        "success": pr_result.get("pr_created", False),
-                        "mode": "web3_skill",
-                        "message": f"PR created for {owner}/{repo}" if pr_result.get("pr_created") else f"Failed to create PR: {pr_result.get('pr_error')}",
-                        "result": {
-                            "owner": owner,
-                            "repo": repo,
-                            "typos_fixed": typos_count,
-                            "pr_created": pr_result.get("pr_created", False),
-                            "pr_url": pr_result.get("pr_url"),
-                            "pr_number": pr_result.get("pr_number"),
-                            "error": pr_result.get("pr_error"),
-                        },
-                    }
-                else:
-                    return {
-                        "success": True,
-                        "mode": "web3_skill",
-                        "message": f"Fixed {typos_count} typos in {owner}/{repo} (PR creation skipped)",
-                        "result": {
-                            "owner": owner,
-                            "repo": repo,
-                            "typos_fixed": typos_count,
-                            "pr_created": False,
-                            "fixed_files": finder_result.get("result", {}).get("fixed_files", []),
-                        },
-                    }
+            if skill_name == "web3_find_issues":
+                owner, repo = self._extract_owner_repo(params)
+                if not owner or not repo:
+                    return {"success": False, "mode": "web3_skill", "error": "owner and repo are required"}
+                labels = params.get("labels")
+                limit = int(params.get("limit", 30))
+                issues = await asyncio.get_event_loop().run_in_executor(
+                    None, lambda: orch.discover_issues(owner, repo, labels=labels, limit=limit)
+                )
+                return {
+                    "success": True,
+                    "mode": "web3_skill",
+                    "message": f"Found {len(issues)} contribution-friendly issues in {owner}/{repo}",
+                    "result": {"owner": owner, "repo": repo, "issues": issues, "total": len(issues)},
+                }
 
             if skill_name == "web3_batch_farm":
                 projects = params.get("projects", [])
                 create_prs = bool(params.get("create_prs", True))
-
                 if not projects or not isinstance(projects, list):
-                    return {
-                        "success": False,
-                        "mode": "web3_skill",
-                        "error": "projects must be a list of {owner, repo} objects",
-                    }
-
+                    return {"success": False, "mode": "web3_skill", "error": "projects must be a list of {owner, repo} objects"}
                 results = []
                 for project in projects:
-                    owner = project.get("owner")
-                    repo = project.get("repo")
-                    if owner and repo:
-                        project_result = await self._execute_web3_skill("web3_contribute_and_pr", {
-                            "owner": owner,
-                            "repo": repo,
-                            "create_pr": create_prs,
-                        })
-                        results.append({
-                            "owner": owner,
-                            "repo": repo,
-                            "result": project_result,
-                        })
-
+                    o = project.get("owner")
+                    r = project.get("repo")
+                    if o and r:
+                        pr = await self._execute_web3_skill("web3_contribute_and_pr", {"owner": o, "repo": r, "create_pr": create_prs})
+                        results.append({"owner": o, "repo": r, "result": pr})
                 successful = sum(1 for r in results if r["result"].get("success"))
-
                 return {
                     "success": successful > 0,
                     "mode": "web3_skill",
-                    "message": f"Batch farm completed: {successful}/{len(projects)} successful",
-                    "result": {
-                        "total": len(projects),
-                        "successful": successful,
-                        "failed": len(projects) - successful,
-                        "details": results,
-                    },
+                    "message": f"Batch farm: {successful}/{len(projects)} successful",
+                    "result": {"total": len(projects), "successful": successful, "failed": len(projects) - successful, "details": results},
                 }
 
             return {
@@ -1456,6 +1356,71 @@ class TypeAgentRuntime:
                 return value.astimezone(timezone.utc).isoformat()
             return str(value)
 
+    async def chat_stream(
+        self,
+        message: str,
+        conversation_history: List[Dict[str, str]],
+        conversation_id: str = "",
+    ):
+        """
+        Streaming chat via Claude Agent SDK. Yields canonical event dicts
+        (see src/agent_framework/streaming.py). Falls back to legacy chat()
+        events when SDK is disabled — yielding one message event with the
+        legacy reply — so callers can always consume a uniform stream.
+        """
+        normalized = (message or "").strip()
+        if not normalized:
+            yield {"type": "error", "message": "message is empty"}
+            return
+
+        if not self._claude_sdk.is_enabled():
+            # Uniform fallback: wrap legacy one-shot reply as a single message event.
+            result = await self.chat(normalized, conversation_history, conversation_id=conversation_id)
+            if result.get("success"):
+                yield {"type": "message", "text": result.get("reply", "")}
+                if result.get("warning"):
+                    yield {"type": "warning", "message": result["warning"]}
+            else:
+                yield {"type": "error", "message": result.get("error", "chat failed")}
+            return
+
+        # Record user message to memory (best-effort).
+        if self._coordinator and conversation_id:
+            try:
+                await self._coordinator.add_to_conversation(
+                    role="user", content=normalized, conversation_id=conversation_id
+                )
+            except Exception as exc:  # pragma: no cover - memory is best-effort
+                logger.warning(f"Failed to record user message: {exc}")
+
+        system_prompt = (
+            "You are Typo Master Agent, an autonomous coding assistant for finding "
+            "and fixing typos in GitHub repositories and contributing to open-source "
+            "projects. You have tools to run typo workflows, execute registered skills, "
+            "list capabilities, and call MCP servers. Prefer calling tools over "
+            "narrating. Be concise. When the user names a repo, run the typo workflow "
+            "rather than describing how to."
+        )
+
+        final_text_parts: List[str] = []
+        async for event in self._claude_sdk.query_stream(
+            message=normalized,
+            history=conversation_history,
+            system_prompt=system_prompt,
+        ):
+            yield event
+            if event.get("type") == "message":
+                final_text_parts.append(event.get("text", ""))
+
+        # Record assistant reply to memory (best-effort).
+        if self._coordinator and conversation_id and final_text_parts:
+            try:
+                await self._coordinator.add_to_conversation(
+                    role="assistant", content="".join(final_text_parts), conversation_id=conversation_id
+                )
+            except Exception as exc:  # pragma: no cover
+                logger.warning(f"Failed to record assistant message: {exc}")
+
     async def chat(
         self,
         message: str,
@@ -1473,6 +1438,17 @@ class TypeAgentRuntime:
         normalized = (message or "").strip()
         if not normalized:
             return {"success": False, "error": "message is empty"}
+
+        # SDK 模式：把流式聚合为一次返回，保持旧 JSON 契约不变。
+        if self._claude_sdk.is_enabled():
+            parts: List[str] = []
+            async for event in self.chat_stream(normalized, conversation_history, conversation_id=conversation_id):
+                if event.get("type") == "message":
+                    parts.append(event.get("text", ""))
+                elif event.get("type") == "error":
+                    return {"success": False, "error": event.get("message", "chat failed")}
+            reply = "".join(parts).strip()
+            return {"success": True, "mode": "claude_sdk", "reply": reply, "model": self._claude_sdk_config.model}
 
         # Record conversation to memory
         if self._coordinator and conversation_id:
