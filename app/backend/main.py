@@ -29,6 +29,9 @@ from app.backend.auth import (
     require_login,
 )
 
+# SSE streaming chat route (alongside the legacy JSON chat route)
+from app.backend.stream_routes import router as stream_router
+
 # MCP SSE Server
 _mcp_router: Optional[Any] = None
 
@@ -170,6 +173,9 @@ app = FastAPI(
     version="0.2.0",
     description="Conversation + Agent control API",
 )
+
+# Mount the SSE streaming chat route (retains the legacy JSON route above).
+app.include_router(stream_router)
 
 app.add_middleware(
     CORSMiddleware,
