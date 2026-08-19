@@ -66,6 +66,65 @@ export async function sendChatMessage(
   );
 }
 
+export interface StreamEvent {
+  type: "text_delta" | "tool_use" | "tool_result" | "message" | "error" | "warning";
+  text?: string;
+  tool?: string;
+  input?: Record<string, unknown>;
+  id?: string;
+  output?: unknown;
+  is_error?: boolean;
+  error?: string;
+  message?: string;
+}
+
+export async function* streamChatMessage(
+  conversationId: string,
+  message: string
+): AsyncGenerator<StreamEvent> {
+  const token = localStorage.getItem("typomaster_jwt");
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...(token ? { Authorization: `Bearer ${token}` } : {})
+  };
+  const resp = await fetch(
+    `${BASE_URL}/api/v1/conversations/${conversationId}/stream`,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ message })
+    }
+  );
+  if (resp.status === 401) {
+    localStorage.removeItem("typomaster_jwt");
+    localStorage.removeItem("typomaster_user");
+    window.dispatchEvent(new CustomEvent("auth:unauthorized"));
+  }
+  if (!resp.ok || !resp.body) {
+    throw new Error(`stream failed: ${resp.status}`);
+  }
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const frames = buffer.split("\n\n");
+    buffer = frames.pop() ?? "";
+    for (const frame of frames) {
+      const line = frame.split("\n").find((l) => l.startsWith("data: "));
+      if (!line) continue;
+      const payload = line.slice(6);
+      try {
+        yield JSON.parse(payload) as StreamEvent;
+      } catch {
+        // skip malformed frames
+      }
+    }
+  }
+}
+
 export async function runWorkflow(payload: WorkflowRequest): Promise<WorkflowTaskResponse> {
   return request<WorkflowTaskResponse>("/api/v1/agent/workflows", {
     method: "POST",

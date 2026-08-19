@@ -23,7 +23,8 @@ import {
   QuestionCircleOutlined,
 } from "@ant-design/icons";
 import { chatStore, getConversationMessages, skillStore, type ChatMessage, type ExecutionStep } from "../../db";
-import { createConversation, sendChatMessage, executeSkill as executeSkillApi } from "../../api";
+import { createConversation, sendChatMessage, streamChatMessage, executeSkill as executeSkillApi } from "../../api";
+import type { StreamEvent } from "../../api";
 import { useConfig } from "../../config";
 import { useAuth } from "../../contexts/AuthContext";
 import SkillList from "../SkillList";
@@ -459,27 +460,91 @@ export default function AIChat({ agentId = "default", onExecuteSkill }: AIChatPr
         }
         await executeSkill(skillName, params);
       } else {
-        let reply;
-        try {
-          reply = await sendChatMessage(currentConversationId, content);
-        } catch (error: any) {
-          if (error.message?.includes("conversation not found")) {
-            const created = await createConversation();
-            currentConversationId = created.conversation_id;
-            setConversationId(currentConversationId);
-            userMessage.conversationId = currentConversationId;
-            reply = await sendChatMessage(currentConversationId, content);
-          } else {
-            throw error;
-          }
-        }
+        // 流式优先：先插入 assistant 占位并增量渲染文本 + tool 步骤；
+        // 失败时降级到一次性 JSON 返回。
+        const assistantTimestamp = Date.now();
         const aiMessage: ChatMessage = {
           conversationId: currentConversationId, agentId, role: "assistant",
-          content: reply.reply, timestamp: Date.now(), mode: reply.mode,
-          metadata: { warning: reply.warning, model: reply.model },
+          content: "", timestamp: assistantTimestamp, mode: "claude_sdk",
+          steps: [],
         };
-        await chatStore.add(aiMessage);
         setMessages(prev => [...prev, aiMessage]);
+
+        const reduceStreamEvent = (ev: StreamEvent, steps: ExecutionStep[]): { text: string; steps: ExecutionStep[] } => {
+          if (ev.type === "text_delta" || ev.type === "message") {
+            return { text: ev.text ?? "", steps };
+          }
+          if (ev.type === "tool_use") {
+            const step: ExecutionStep = {
+              id: ev.id ?? `s-${steps.length}`,
+              name: ev.tool ?? "tool",
+              description: ev.input ? `调用: ${JSON.stringify(ev.input)}` : undefined,
+              status: "running",
+              icon: "tool",
+              startTime: Date.now(),
+            };
+            return { text: "", steps: [...steps, step] };
+          }
+          if (ev.type === "tool_result") {
+            const idx = steps.findIndex(s => s.id === ev.id);
+            if (idx < 0) { return { text: "", steps }; }
+            const finishedSteps = [...steps];
+            finishedSteps[idx] = {
+              ...finishedSteps[idx],
+              status: ev.is_error ? "failed" : "completed",
+              endTime: Date.now(),
+              description: ev.is_error
+                ? `失败: ${ev.error ?? ""}`
+                : `输出: ${JSON.stringify(ev.output ?? "").slice(0, 300)}`,
+            };
+            return { text: "", steps: finishedSteps };
+          }
+          return { text: "", steps };
+        };
+
+        let streamed = false;
+        try {
+          let text = "";
+          let steps: ExecutionStep[] = [];
+          for await (const ev of streamChatMessage(currentConversationId, content)) {
+            streamed = true;
+            const r = reduceStreamEvent(ev, steps);
+            text += r.text;
+            steps = r.steps;
+            const updated: ChatMessage = {
+              ...aiMessage, content: text, steps,
+            };
+            setMessages(prev => prev.map(m => m.timestamp === assistantTimestamp ? updated : m));
+          }
+          if (text) {
+            await chatStore.add({ ...aiMessage, content: text, steps: steps.length ? steps : undefined });
+          }
+        } catch (error: any) {
+          // 流式失败：降级到 JSON 一次性返回
+          let reply;
+          try {
+            reply = await sendChatMessage(currentConversationId, content);
+          } catch (err: any) {
+            if (err.message?.includes("conversation not found")) {
+              const created = await createConversation();
+              currentConversationId = created.conversation_id;
+              setConversationId(currentConversationId);
+              userMessage.conversationId = currentConversationId;
+              reply = await sendChatMessage(currentConversationId, content);
+            } else {
+              throw err;
+            }
+          }
+          if (!streamed) {
+            const fallback: ChatMessage = {
+              conversationId: currentConversationId, agentId, role: "assistant",
+              content: reply.reply, timestamp: assistantTimestamp, mode: reply.mode,
+              metadata: { warning: reply.warning, model: reply.model },
+            };
+            await chatStore.add(fallback);
+            setMessages(prev => prev.map(m => m.timestamp === assistantTimestamp ? fallback : m));
+          }
+        }
       }
     } catch (error) {
       message.error("发送失败: " + String(error));
