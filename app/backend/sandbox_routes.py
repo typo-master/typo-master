@@ -46,7 +46,9 @@ def _worker_from_header(authorization: Optional[str] = Header(default=None)) -> 
     record = _tokens.validate(token.strip())
     if record is None:
         raise HTTPException(status_code=401, detail="invalid or revoked runner token")
-    return record
+    # The raw token is needed to derive the per-worker signing key. It is used
+    # for this request only and never stored or logged.
+    return {**record, "_token": token.strip()}
 
 
 # --------------------------------------------------------------------------- #
@@ -72,7 +74,7 @@ async def claim_job(request: ClaimRequest, worker: Dict[str, Any] = Depends(_wor
     while True:
         job = _queue.claim(request.worker_id or worker["worker_id"])
         if job is not None:
-            return {"job": job.to_worker()}
+            return {"job": _signed_job(job, worker, worker["_token"])}
         if asyncio.get_event_loop().time() >= deadline:
             # No work: an explicit 204, which the runner treats as "poll again".
             return Response(status_code=204)
@@ -81,6 +83,28 @@ async def claim_job(request: ClaimRequest, worker: Dict[str, Any] = Depends(_wor
 
 class HeartbeatRequest(BaseModel):
     worker_id: str = ""
+
+
+def _signed_job(job, worker_record: Dict[str, Any], token: str) -> Dict[str, Any]:
+    """The job as the worker sees it, authenticated end to end.
+
+    The signature covers argv, policy, env, identity, nonce and issue time with
+    a per-worker key (derived from the token that authenticated this call), so
+    a worker refuses a body that was altered in transit or by a compromised
+    queue, and refuses to execute one twice.
+    """
+    from agent_sandbox.channel import JobEnvelope, sign_job
+
+    wire = job.to_worker()
+    envelope = JobEnvelope(
+        job_id=job.id, argv=job.argv, tenant_id=job.tenant_id,
+        agent_type=job.agent_type, policy=job.policy, env=job.env,
+        secret_env=job.secret_env, work_subdir=job.work_subdir,
+        artifacts=getattr(job, "artifacts", []), lease_seconds=job.lease_seconds,
+        nonce=job.nonce, issued_at=job.issued_at,
+    )
+    wire["signature"] = sign_job(envelope, token)
+    return wire
 
 
 @router.post("/jobs/{job_id}/heartbeat")
@@ -104,6 +128,13 @@ class ResultRequest(BaseModel):
     # Files the job asked to be sent back (path -> {"text": ...}); capped by the
     # worker, and re-capped here so a rogue worker cannot inflate the store.
     artifacts: Dict[str, Any] = Field(default_factory=dict)
+    # Receipt: identity of the worker and the job it actually ran, plus the
+    # signature that binds the payload to both.
+    worker_id: str = ""
+    tenant_id: str = ""
+    nonce: str = ""
+    cancelled: bool = False
+    signature: str = ""
 
 
 _MAX_RESULT_BYTES = 4_000_000
@@ -115,9 +146,46 @@ async def report_result(job_id: str, request: ResultRequest,
     payload = request.model_dump()
     if len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) > _MAX_RESULT_BYTES:
         raise HTTPException(status_code=413, detail="result too large")
-    if not _queue.finish(job_id, payload):
+    job = _queue.get(job_id)
+    if job is None:
         raise HTTPException(status_code=404, detail="unknown job")
-    return {"ok": True}
+    # Verify the worker's receipt: signed with this worker's key, for this job,
+    # for the nonce the control plane issued. A forged or replayed result is
+    # stored but flagged, never silently trusted.
+    receipt_note = _verify_receipt(job, payload, worker["_token"])
+    if not _queue.finish(job_id, payload, receipt=receipt_note):
+        raise HTTPException(status_code=404, detail="unknown job")
+    return {"ok": True, "receipt_verified": receipt_note["verified"]}
+
+
+def _verify_receipt(job, payload: Dict[str, Any], token: str) -> Dict[str, Any]:
+    from agent_sandbox.channel import ResultReceipt, verify_result
+
+    receipt = ResultReceipt(
+        job_id=job.id, worker_id=str(payload.get("worker_id") or ""),
+        tenant_id=str(payload.get("tenant_id") or ""),
+        nonce=str(payload.get("nonce") or ""),
+        ok=bool(payload.get("ok")), returncode=int(payload.get("returncode") or 0),
+        stdout=str(payload.get("stdout") or ""), stderr=str(payload.get("stderr") or ""),
+        timed_out=bool(payload.get("timed_out")), cancelled=bool(payload.get("cancelled")),
+        sandboxed=bool(payload.get("sandboxed", True)),
+        error=payload.get("error"), artifacts=payload.get("artifacts") or {},
+    )
+    problems: list[str] = []
+    if receipt.nonce != job.nonce:
+        problems.append("nonce mismatch")
+    if receipt.tenant_id != job.tenant_id:
+        problems.append("tenant mismatch")
+    signature = str(payload.get("signature") or "")
+    if not signature:
+        problems.append("missing signature")
+    else:
+        try:
+            verify_result(receipt, signature, token)
+        except ValueError as exc:
+            problems.append(str(exc))
+    return {"verified": not problems, "problems": problems,
+            "worker_id": receipt.worker_id, "nonce": receipt.nonce}
 
 
 # --------------------------------------------------------------------------- #
@@ -229,15 +297,22 @@ class SubmitJobRequest(BaseModel):
     # Globs (relative to the work dir) whose contents come back with the result.
     artifacts: list[str] = Field(default_factory=list, max_length=32)
     lease_seconds: float = DEFAULT_LEASE_SECONDS
+    # Identity of the work. Without an explicit tenant the job is attributed to
+    # the submitting admin, so a job is never anonymous.
+    tenant_id: str = ""
+    agent_type: str = "shell"
+    secret_env: list[str] = Field(default_factory=list, max_length=32)
 
 
 @router.post("/jobs")
 async def submit_job(request: SubmitJobRequest,
-                     _admin: Dict[str, Any] = Depends(require_admin)):
+                     admin: Dict[str, Any] = Depends(require_admin)):
+    tenant = str(request.tenant_id or admin.get("user_id") or "")
     job = _queue.enqueue(
         argv=request.argv, policy=request.policy, env=request.env,
         work_subdir=request.work_subdir, artifacts=request.artifacts,
-        lease_seconds=request.lease_seconds,
+        lease_seconds=request.lease_seconds, tenant_id=tenant,
+        agent_type=request.agent_type, secret_env=request.secret_env,
     )
     return {"job_id": job.id, "state": job.state}
 
@@ -248,7 +323,11 @@ async def get_job(job_id: str, _admin: Dict[str, Any] = Depends(require_admin)):
     if job is None:
         raise HTTPException(status_code=404, detail="unknown job")
     return {"job_id": job.id, "state": job.state, "result": job.result,
-            "worker_id": job.worker_id}
+            "worker_id": job.worker_id, "tenant_id": job.tenant_id,
+            "agent_type": job.agent_type,
+            # Did the worker's receipt verify? False means the payload is
+            # stored but must not be trusted as that worker's genuine result.
+            "receipt": job.receipt}
 
 
 @router.post("/jobs/{job_id}/cancel")

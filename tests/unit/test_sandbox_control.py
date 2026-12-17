@@ -8,6 +8,21 @@ from app.backend import sandbox_control as sc
 from app.backend import sandbox_routes as sr
 
 
+
+def _signed_result(job, token, *, ok=True, rc=0, stdout="", stderr="", artifacts=None):
+    """Build the receipt a real worker would send."""
+    from agent_sandbox.channel import ResultReceipt, sign_result
+
+    receipt = ResultReceipt(job_id=job.id, worker_id="w1", tenant_id=job.tenant_id,
+                            nonce=job.nonce, ok=ok, returncode=rc, stdout=stdout,
+                            stderr=stderr, artifacts=artifacts or {})
+    return {
+        "job_id": job.id, "worker_id": "w1", "tenant_id": job.tenant_id,
+        "nonce": job.nonce, "ok": ok, "returncode": rc, "stdout": stdout,
+        "stderr": stderr, "artifacts": artifacts or {},
+        "signature": sign_result(receipt, token),
+    }
+
 @pytest.mark.unit
 def test_token_issue_validate_revoke():
     store = sc.RunnerTokenStore()
@@ -82,12 +97,13 @@ def test_round_trip_claim_execute_report():
     work = "/tmp/agent-sbx-roundtrip"
     os.makedirs(work, exist_ok=True)
     result = sandbox.run(argv, sandbox.SandboxPolicy(write_dir=work, timeout=20), cwd=work)
-    reported = client.post(f"/api/v1/sandbox/jobs/{job.id}/result", json={
-        "job_id": job.id, "ok": result.ok, "returncode": result.returncode,
-        "stdout": result.stdout, "stderr": result.stderr,
+    receipt = client.post(f"/api/v1/sandbox/jobs/{job.id}/result", json={
+        **dict(_signed_result(job, token, ok=result.ok, rc=result.returncode,
+                              stdout=result.stdout, stderr=result.stderr)),
         "timed_out": result.timed_out, "sandboxed": result.sandboxed,
     }, headers=auth)
-    assert reported.status_code == 200
+    assert receipt.status_code == 200
+    assert receipt.json()["receipt_verified"] is True
     assert "65534" in (sr._queue.get(job.id).result or {}).get("stdout", "")
 
 
@@ -160,11 +176,11 @@ def test_result_keeps_artifacts():
     auth = {"Authorization": f"Bearer {token}"}
     job = sr._queue.enqueue(argv=["/bin/true"])
     client.post("/api/v1/sandbox/jobs/claim", json={"worker_id": "w"}, headers=auth)
-    r = client.post(f"/api/v1/sandbox/jobs/{job.id}/result", json={
-        "job_id": job.id, "ok": True, "returncode": 0, "stdout": "", "stderr": "",
-        "artifacts": {"out.txt": {"text": "hello"}},
-    }, headers=auth)
+    r = client.post(f"/api/v1/sandbox/jobs/{job.id}/result",
+                    json=_signed_result(job, token, artifacts={"out.txt": {"text": "hello"}}),
+                    headers=auth)
     assert r.status_code == 200
+    assert r.json()["receipt_verified"] is True
     assert sr._queue.get(job.id).result["artifacts"]["out.txt"]["text"] == "hello"
 
 
@@ -192,3 +208,95 @@ def test_hello_binds_the_runtime_id():
                 json={"worker_id": "host-machineid", "version": "0.3.0"}, headers=auth)
     record = sr._tokens.by_runtime_id("host-machineid")
     assert record and record["label"] == "lax"
+
+
+@pytest.mark.unit
+def test_forged_receipt_is_flagged_not_trusted():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    app = FastAPI()
+    app.include_router(sr.router)
+    client = TestClient(app)
+    sr._tokens._workers.clear()
+    token = sr._tokens.issue("f")
+    auth = {"Authorization": f"Bearer {token}"}
+    job = sr._queue.enqueue(argv=["/bin/true"], tenant_id="user-7", agent_type="codex")
+    client.post("/api/v1/sandbox/jobs/claim", json={"worker_id": "w1"}, headers=auth)
+
+    forged = _signed_result(job, token, stdout="ok")
+    forged["stdout"] = "tampered"           # payload changed after signing
+    r = client.post(f"/api/v1/sandbox/jobs/{job.id}/result", json=forged, headers=auth)
+    assert r.status_code == 200             # stored, but not trusted
+    assert r.json()["receipt_verified"] is False
+    note = sr._queue.get(job.id).receipt
+    assert "signature mismatch" in " ".join(note["problems"])
+
+
+@pytest.mark.unit
+def test_job_carries_identity_and_is_signed():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from agent_sandbox.channel import JobEnvelope, verify_job
+
+    app = FastAPI()
+    app.include_router(sr.router)
+    client = TestClient(app)
+    sr._tokens._workers.clear()
+    token = sr._tokens.issue("id")
+    auth = {"Authorization": f"Bearer {token}"}
+    job = sr._queue.enqueue(argv=["/bin/true"], tenant_id="user-7", agent_type="claude-code")
+    wire = client.post("/api/v1/sandbox/jobs/claim", json={"worker_id": "w1"},
+                       headers=auth).json()["job"]
+    assert wire["tenant_id"] == "user-7"
+    assert wire["agent_type"] == "claude-code"
+    assert wire["nonce"]
+    envelope = JobEnvelope(job_id=wire["id"], argv=wire["argv"],
+                           tenant_id=wire["tenant_id"], agent_type=wire["agent_type"],
+                           policy=wire["policy"], env=wire["env"],
+                           secret_env=wire["secret_env"], work_subdir=wire["work_subdir"],
+                           artifacts=wire["artifacts"], lease_seconds=wire["lease_seconds"],
+                           nonce=wire["nonce"], issued_at=wire["issued_at"])
+    verify_job(envelope, wire["signature"], token)     # raises if not authentic
+
+
+@pytest.mark.unit
+def test_submit_passes_identity_through():
+    """A submitted job carries tenant/agent/secret_env, not an anonymous shell."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    app = FastAPI()
+    app.include_router(sr.router)
+    # Override the dependency exactly as the router imported it.
+    app.dependency_overrides[sr.require_admin] = lambda: {"user_id": "u-1"}
+    client = TestClient(app)
+    r = client.post("/api/v1/sandbox/jobs", json={
+        "argv": ["/bin/sh", "-c", "echo hi"], "tenant_id": "", "agent_type": "codex",
+        "secret_env": ["GW_KEY"], "env": {"GW_KEY": "v"},
+    })
+    assert r.status_code == 200
+    job = sr._queue.get(r.json()["job_id"])
+    assert job.tenant_id == "u-1"          # defaults to the submitter
+    assert job.agent_type == "codex"
+    assert job.secret_env == ["GW_KEY"]
+    assert job.nonce
+
+
+@pytest.mark.unit
+def test_get_job_exposes_receipt_verdict():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    app = FastAPI()
+    app.include_router(sr.router)
+    app.dependency_overrides[sr.require_admin] = lambda: {"user_id": "u-1"}
+    client = TestClient(app)
+    sr._tokens._workers.clear()
+    token = sr._tokens.issue("v")
+    auth = {"Authorization": f"Bearer {token}"}
+    job = sr._queue.enqueue(argv=["/bin/true"], tenant_id="t-1")
+    client.post("/api/v1/sandbox/jobs/claim", json={"worker_id": "w1"}, headers=auth)
+    client.post(f"/api/v1/sandbox/jobs/{job.id}/result", json=_signed_result(job, token), headers=auth)
+    view = client.get(f"/api/v1/sandbox/jobs/{job.id}").json()
+    assert view["tenant_id"] == "t-1"
+    assert view["receipt"]["verified"] is True
