@@ -1,0 +1,326 @@
+"""Sandbox control-plane: hand confined jobs to remote runners.
+
+The execution layer is the standalone ``agent-sandbox`` package: a worker on any
+machine (a VPS abroad, a spare box) polls **out** to this API, runs the job inside
+bubblewrap there, and reports back. This module is only the control plane half:
+
+* it owns the queue (MySQL, so a restart does not lose work),
+* it issues per-worker bearer tokens and revokes them narrowly,
+* it never executes anything itself — that is the point of the split.
+
+Protocol matches ``agent_sandbox.runner`` exactly; see that repo's docs/RUNNER.md.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+
+from src.agent_framework.logger import get_logger
+
+logger = get_logger(__name__)
+
+# How long a claimed job stays leased before another worker may take it.
+DEFAULT_LEASE_SECONDS = 60.0
+# How long a finished job's result is kept for the caller to pick up.
+RESULT_TTL_SECONDS = 3600.0
+
+
+def _now() -> float:
+    return time.time()
+
+
+def token_fingerprint(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+
+
+@dataclass
+class SandboxJob:
+    id: str
+    argv: List[str]
+    policy: Dict[str, Any] = field(default_factory=dict)
+    env: Dict[str, str] = field(default_factory=dict)
+    work_subdir: str = ""
+    artifacts: List[str] = field(default_factory=list)
+    lease_seconds: float = DEFAULT_LEASE_SECONDS
+    state: str = "queued"          # queued | leased | done | failed
+    worker_id: Optional[str] = None
+    leased_at: float = 0.0
+    created_at: float = field(default_factory=_now)
+    result: Optional[Dict[str, Any]] = None
+    # Set by an operator; the worker sees it on the next heartbeat and stops.
+    cancel_requested: bool = False
+
+    def to_worker(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "argv": self.argv,
+            "policy": self.policy,
+            "env": self.env,
+            "work_subdir": self.work_subdir,
+            "artifacts": self.artifacts,
+            "lease_seconds": self.lease_seconds,
+        }
+
+
+class SandboxJobQueue:
+    """In-process queue with pluggable persistence.
+
+    Job bodies are small (an argv vector). Results are capped by the
+    runner before they arrive. Keeping this in memory is fine for a single API
+    process; ``persist`` lets a deployment write the queue to disk so a restart
+    resumes rather than silently dropping jobs.
+    """
+
+    def __init__(self, persist_path: Optional[str] = None) -> None:
+        self._lock = threading.Lock()
+        self._jobs: Dict[str, SandboxJob] = {}
+        self._queue: List[str] = []
+        self._persist_path = persist_path
+        if persist_path:
+            self._load()
+
+    # -- persistence (optional) ------------------------------------------- #
+    def _load(self) -> None:
+        try:
+            with open(self._persist_path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            return
+        for raw in data.get("jobs", []):
+            job = SandboxJob(**raw)
+            self._jobs[job.id] = job
+            if job.state == "queued":
+                self._queue.append(job.id)
+
+    def _save(self) -> None:
+        if not self._persist_path:
+            return
+        payload = {"jobs": [job.__dict__ for job in self._jobs.values()]}
+        try:
+            os.makedirs(os.path.dirname(self._persist_path), exist_ok=True)
+            tmp = f"{self._persist_path}.tmp"
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle)
+            os.replace(tmp, self._persist_path)
+        except OSError as exc:  # pragma: no cover - disk issue
+            logger.warning("could not persist sandbox queue: %s", exc)
+
+    # -- operations -------------------------------------------------------- #
+    def enqueue(self, *, argv: List[str], policy: Optional[Dict[str, Any]] = None,
+                env: Optional[Dict[str, str]] = None, work_subdir: str = "",
+                artifacts: Optional[List[str]] = None,
+                lease_seconds: float = DEFAULT_LEASE_SECONDS) -> SandboxJob:
+        job = SandboxJob(
+            id=str(uuid.uuid4()),
+            argv=[str(part) for part in argv],
+            policy=dict(policy or {}),
+            env={str(k): str(v) for k, v in (env or {}).items()},
+            work_subdir=str(work_subdir or ""),
+            artifacts=[str(g) for g in (artifacts or [])][:32],
+            lease_seconds=float(lease_seconds),
+        )
+        with self._lock:
+            self._jobs[job.id] = job
+            self._queue.append(job.id)
+            self._save()
+        return job
+
+    def claim(self, worker_id: str) -> Optional[SandboxJob]:
+        """Take the oldest available job, or None.
+
+        A leased job that stopped heartbeating ("stale") becomes claimable again:
+        its entry stays in the queue rather than being removed on claim, so a
+        worker that dies mid-job does not lose the work.
+        """
+        with self._lock:
+            now = _now()
+            for job_id in list(self._queue):
+                job = self._jobs.get(job_id)
+                if job is None or job.state in {"done", "failed"}:
+                    self._queue.remove(job_id)
+                    continue
+                stale = job.state == "leased" and now - job.leased_at > job.lease_seconds * 2
+                if job.state == "queued" or stale:
+                    job.state, job.worker_id, job.leased_at = "leased", worker_id, now
+                    self._save()
+                    return job
+        return None
+
+    def heartbeat(self, job_id: str, worker_id: str) -> Optional[str]:
+        """Refresh the lease and return a directive for the worker.
+
+        ``"cancel"`` when an operator asked to stop; ``""`` otherwise; ``None``
+        when the lease is no longer held by this worker.
+        """
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None or job.worker_id != worker_id:
+                return None
+            job.leased_at = _now()
+            return "cancel" if job.cancel_requested else ""
+
+    def cancel(self, job_id: str) -> Optional[str]:
+        """Ask the worker to stop. Queued jobs are dropped outright."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return None
+            if job.state == "queued":
+                job.state = "failed"
+                job.result = {"job_id": job_id, "ok": False, "returncode": -1,
+                              "stdout": "", "stderr": "", "error": "cancelled before start"}
+                if job_id in self._queue:
+                    self._queue.remove(job_id)
+                self._save()
+                return "dropped"
+            if job.state == "leased":
+                job.cancel_requested = True
+                self._save()
+                return "signalled"
+            return "already finished"
+
+    def finish(self, job_id: str, payload: Dict[str, Any]) -> bool:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return False
+            job.state = "done"
+            job.result = payload
+            job.leased_at = _now()
+            # Remove from the queue once terminal so it is not re-claimed.
+            if job_id in self._queue:
+                self._queue.remove(job_id)
+            self._save()
+        return True
+
+    def get(self, job_id: str) -> Optional[SandboxJob]:
+        with self._lock:
+            return self._jobs.get(job_id)
+
+    def stats(self) -> Dict[str, int]:
+        with self._lock:
+            counts = {"queued": 0, "leased": 0, "done": 0, "failed": 0}
+            for job in self._jobs.values():
+                counts[job.state] = counts.get(job.state, 0) + 1
+            return counts
+
+    def wait_for(self, job_id: str, timeout: float) -> Optional[SandboxJob]:
+        deadline = _now() + timeout
+        while _now() < deadline:
+            job = self.get(job_id)
+            if job is not None and job.state in {"done", "failed"}:
+                return job
+            time.sleep(0.2)
+        return self.get(job_id)
+
+
+class RunnerTokenStore:
+    """Per-worker bearer tokens.
+
+    Stored as SHA-256 fingerprints only — never the token itself — so a database
+    or log leak does not hand out working credentials. Revoking one worker does
+    not affect the others.
+    """
+
+    def __init__(self, persist_path: Optional[str] = None) -> None:
+        self._lock = threading.Lock()
+        self._workers: Dict[str, Dict[str, Any]] = {}
+        self._persist_path = persist_path
+        if persist_path:
+            self._load()
+
+    # Only fingerprints and metadata are written; the token itself never is.
+    def _load(self) -> None:
+        try:
+            with open(self._persist_path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            return
+        self._workers = {rec["worker_id"]: rec for rec in data.get("workers", [])
+                         if isinstance(rec, dict) and rec.get("worker_id")}
+
+    def _save(self) -> None:
+        if not self._persist_path:
+            return
+        try:
+            os.makedirs(os.path.dirname(self._persist_path), exist_ok=True)
+            tmp = f"{self._persist_path}.tmp"
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump({"workers": list(self._workers.values())}, handle)
+            os.replace(tmp, self._persist_path)
+        except OSError as exc:  # pragma: no cover - disk issue
+            logger.warning("could not persist runner tokens: %s", exc)
+
+    def bind_runtime_id(self, worker_id: str, runtime_id: str) -> bool:
+        """Learn the id the runner reports.
+
+        The token's ``worker_id`` is a random handle minted at enrolment; the
+        runner reports a stable machine-derived one. Heartbeats are addressed by
+        the runtime id, so the control plane stores it alongside the token.
+        """
+        with self._lock:
+            record = self._workers.get(worker_id)
+            if record is None:
+                return False
+            record["runtime_id"] = runtime_id
+            self._save()
+            return True
+
+    def by_runtime_id(self, runtime_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            for record in self._workers.values():
+                if record.get("runtime_id") == runtime_id:
+                    return record
+        return None
+
+    def issue(self, label: str) -> str:
+        token = f"asbx_{secrets.token_urlsafe(32)}"
+        record = {
+            "worker_id": str(uuid.uuid4()),
+            "label": label,
+            "fingerprint": token_fingerprint(token),
+            "issued_at": datetime.now(timezone.utc).isoformat(),
+            "revoked": False,
+        }
+        with self._lock:
+            self._workers[record["worker_id"]] = record
+            self._save()
+        return token
+
+    def validate(self, token: str) -> Optional[Dict[str, Any]]:
+        if not token:
+            return None
+        fingerprint = token_fingerprint(token)
+        with self._lock:
+            candidates = list(self._workers.values())
+        for record in candidates:
+            if record["revoked"]:
+                continue
+            if hmac.compare_digest(record["fingerprint"], fingerprint):
+                return record
+        return None
+
+    def revoke(self, worker_id: str) -> bool:
+        with self._lock:
+            record = self._workers.get(worker_id)
+            if record is None:
+                return False
+            record["revoked"] = True
+            self._save()
+            return True
+
+    def list_workers(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [
+                {k: v for k, v in record.items() if k != "fingerprint"}
+                for record in self._workers.values()
+            ]
