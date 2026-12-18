@@ -63,10 +63,15 @@ def _start_sweeper() -> None:
             pass
 
     async def _sweeper_forever() -> None:
+        from app.backend import workspaces as _workspaces
+
         while True:
             try:
                 await asyncio.to_thread(_queue.sweep)
                 await asyncio.to_thread(_queue.prune)
+                store = _workspaces.get_workspace_store()
+                if store is not None:
+                    await asyncio.to_thread(store.sync_once)
             except Exception:  # pragma: no cover - a sweep must not die
                 pass
             await asyncio.sleep(30)
@@ -75,6 +80,20 @@ def _start_sweeper() -> None:
 
 
 _start_sweeper()
+
+
+def _kick_workspace_sync() -> None:
+    """Tell the workspace layer a job reached a terminal state.
+
+    Best-effort and synchronous-free: the sync itself does not raise, and the
+    worker must get `{"ok": true}` even if the mirror write fails.
+    """
+    try:
+        from app.backend import workspaces as _workspaces
+
+        _workspaces.kick_sync()
+    except Exception:  # pragma: no cover - mirroring must never break the worker
+        pass
 
 
 # --------------------------------------------------------------------------- #
@@ -139,7 +158,9 @@ def _signed_job(job, worker_record: Dict[str, Any], token: str) -> Dict[str, Any
         job_id=job.id, argv=job.argv, tenant_id=job.tenant_id,
         agent_type=job.agent_type, policy=job.policy, env=job.env,
         secret_env=job.secret_env, work_subdir=job.work_subdir,
-        artifacts=getattr(job, "artifacts", []), lease_seconds=job.lease_seconds,
+        artifacts=getattr(job, "artifacts", []),
+        files=getattr(job, "files", {}),
+        lease_seconds=job.lease_seconds,
         nonce=job.nonce, issued_at=job.issued_at,
     )
     wire["signature"] = sign_job(envelope, token)
@@ -194,7 +215,11 @@ async def report_result(job_id: str, request: ResultRequest,
     receipt_note = _verify_receipt(job, payload, worker["_token"])
     if not _queue.finish(job_id, payload, receipt=receipt_note):
         raise HTTPException(status_code=404, detail="unknown job")
+    # A workspace row that mirrors this job should converge immediately rather
+    # than wait for the next sweep tick; the sync pass is cheap and idempotent.
+    _kick_workspace_sync()
     return {"ok": True, "receipt_verified": receipt_note["verified"]}
+
 
 
 def _verify_receipt(job, payload: Dict[str, Any], token: str) -> Dict[str, Any]:

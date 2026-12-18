@@ -50,6 +50,10 @@ class SandboxJob:
     env: Dict[str, str] = field(default_factory=dict)
     work_subdir: str = ""
     artifacts: List[str] = field(default_factory=list)
+    # Input files: {"relative/path": base64}. Materialised inside the job's
+    # work dir by the runner; the workspace flow uses this to ship a user's
+    # project to a worker with no shared filesystem.
+    files: Dict[str, str] = field(default_factory=dict)
     # Identity of the work: whose tenant/user it is, which agent runtime it
     # runs, and which env vars carry credentials (redacted before upload).
     tenant_id: str = ""
@@ -76,6 +80,7 @@ class SandboxJob:
             "env": self.env,
             "work_subdir": self.work_subdir,
             "artifacts": self.artifacts,
+            "files": self.files,
             "lease_seconds": self.lease_seconds,
             "tenant_id": self.tenant_id,
             "agent_type": self.agent_type,
@@ -132,6 +137,7 @@ class SandboxJobQueue:
     def enqueue(self, *, argv: List[str], policy: Optional[Dict[str, Any]] = None,
                 env: Optional[Dict[str, str]] = None, work_subdir: str = "",
                 artifacts: Optional[List[str]] = None,
+                files: Optional[Dict[str, str]] = None,
                 lease_seconds: float = DEFAULT_LEASE_SECONDS,
                 tenant_id: str = "", agent_type: str = "shell",
                 secret_env: Optional[List[str]] = None) -> SandboxJob:
@@ -142,6 +148,7 @@ class SandboxJobQueue:
             env={str(k): str(v) for k, v in (env or {}).items()},
             work_subdir=str(work_subdir or ""),
             artifacts=[str(g) for g in (artifacts or [])][:32],
+            files={str(k): str(v) for k, v in (files or {}).items()},
             lease_seconds=float(lease_seconds),
             tenant_id=str(tenant_id or ""),
             agent_type=str(agent_type or "shell"),
@@ -268,6 +275,29 @@ class SandboxJobQueue:
             for job in self._jobs.values():
                 counts[job.state] = counts.get(job.state, 0) + 1
             return counts
+
+    def sweep(self) -> int:
+        """Requeue leased jobs whose worker stopped heartbeating.
+
+        ``claim()`` already treats a stale lease as claimable, but that only
+        runs when a worker asks for work — a single dead worker means nobody
+        ever calls claim and the job waits forever. A background sweeper makes
+        recovery independent of traffic.
+        """
+        requeued = 0
+        now = _now()
+        with self._lock:
+            for job in self._jobs.values():
+                if job.state != "leased":
+                    continue
+                if now - job.leased_at > job.lease_seconds * 2:
+                    job.state, job.worker_id = "queued", None
+                    if job.id not in self._queue:
+                        self._queue.append(job.id)
+                    requeued += 1
+            if requeued:
+                self._save()
+        return requeued
 
     def wait_for(self, job_id: str, timeout: float) -> Optional[SandboxJob]:
         deadline = _now() + timeout
