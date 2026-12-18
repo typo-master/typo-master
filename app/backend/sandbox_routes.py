@@ -51,6 +51,32 @@ def _worker_from_header(authorization: Optional[str] = Header(default=None)) -> 
     return {**record, "_token": token.strip()}
 
 
+def _start_sweeper() -> None:
+    """Requeue dead leases on a timer, independent of claim traffic."""
+    import asyncio
+    import threading
+
+    def loop() -> None:
+        try:
+            asyncio.run(_sweeper_forever())
+        except Exception:  # pragma: no cover - defensive
+            pass
+
+    async def _sweeper_forever() -> None:
+        while True:
+            try:
+                await asyncio.to_thread(_queue.sweep)
+                await asyncio.to_thread(_queue.prune)
+            except Exception:  # pragma: no cover - a sweep must not die
+                pass
+            await asyncio.sleep(30)
+
+    threading.Thread(target=loop, daemon=True, name="sbx-sweeper").start()
+
+
+_start_sweeper()
+
+
 # --------------------------------------------------------------------------- #
 # worker endpoints (per-worker bearer token)
 # --------------------------------------------------------------------------- #
@@ -96,6 +122,17 @@ def _signed_job(job, worker_record: Dict[str, Any], token: str) -> Dict[str, Any
     queue, and refuses to execute one twice.
     """
     from agent_sandbox.channel import JobEnvelope, sign_job
+
+    # A job may sit in the queue for a long time before a worker claims it. The
+    # worker rejects anything whose ``issued_at`` is too old (replay/freshness
+    # guard), so the signature must be minted **at dispatch**, not at enqueue:
+    # signing the enqueue time made every job older than the skew window
+    # permanently unexecutable — it was claimed, refused, and silently dropped.
+    import time
+    import uuid
+
+    job.nonce = uuid.uuid4().hex      # fresh nonce per dispatch (also anti-replay)
+    job.issued_at = time.time()
 
     wire = job.to_worker()
     envelope = JobEnvelope(

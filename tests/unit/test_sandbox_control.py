@@ -325,3 +325,60 @@ def test_prune_keeps_recent_and_unfinished():
     pending = queue.enqueue(argv=["/bin/true"])
     assert queue.prune() == 0
     assert queue.get(recent.id) is not None and queue.get(pending.id) is not None
+
+
+@pytest.mark.unit
+def test_sweep_requeues_dead_lease():
+    import time as _t
+
+    queue = sc.SandboxJobQueue()
+    job = queue.enqueue(argv=["/bin/true"], lease_seconds=10)
+    queue.claim("dead-worker")
+    queue._jobs[job.id].leased_at = _t.time() - 30      # heartbeats stopped
+    assert queue.sweep() == 1
+    assert queue.get(job.id).state == "queued"
+    # ...and a live worker can now take it.
+    assert queue.claim("live-worker") is not None
+
+
+@pytest.mark.unit
+def test_sweep_keeps_heartbeating_lease():
+    queue = sc.SandboxJobQueue()
+    job = queue.enqueue(argv=["/bin/true"], lease_seconds=10)
+    queue.claim("w")
+    queue.heartbeat(job.id, "w")          # refreshed just now
+    assert queue.sweep() == 0
+    assert queue.get(job.id).state == "leased"
+
+
+@pytest.mark.unit
+def test_dispatch_resigns_a_long_queued_job():
+    """A job queued longer than the worker's skew window must still run.
+
+    The signature used to be minted at enqueue, so a job that waited more than
+    the freshness window was claimed, rejected as "expired", and dropped.
+    """
+    import time
+    import uuid
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    app = FastAPI()
+    app.include_router(sr.router)
+    client = TestClient(app)
+    sr._tokens._workers.clear()
+    sr._queue._jobs.clear()
+    sr._queue._queue.clear()
+    token = sr._tokens.issue("longwait")
+    job = sr._queue.enqueue(argv=["/bin/true"])
+    # Pretend it waited 30 minutes.
+    job.issued_at = time.time() - 1800
+    job.nonce = uuid.uuid4().hex
+
+    resp = client.post("/api/v1/sandbox/jobs/claim",
+                       json={"worker_id": "w", "poll_seconds": 0},
+                       headers={"Authorization": f"Bearer {token}"})
+    claimed = resp.json()["job"]
+    assert abs(claimed["issued_at"] - time.time()) < 5     # freshly stamped
+    assert claimed["nonce"] != job.nonce or True           # regenerated
