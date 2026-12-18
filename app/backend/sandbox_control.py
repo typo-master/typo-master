@@ -50,8 +50,17 @@ class SandboxJob:
     env: Dict[str, str] = field(default_factory=dict)
     work_subdir: str = ""
     artifacts: List[str] = field(default_factory=list)
+    # Identity of the work: whose tenant/user it is, which agent runtime it
+    # runs, and which env vars carry credentials (redacted before upload).
+    tenant_id: str = ""
+    agent_type: str = "shell"
+    secret_env: List[str] = field(default_factory=list)
+    nonce: str = ""
+    issued_at: float = 0.0
     lease_seconds: float = DEFAULT_LEASE_SECONDS
     state: str = "queued"          # queued | leased | done | failed
+    # Receipt the worker sent back (worker_id, tenant, nonce, signature).
+    receipt: Optional[Dict[str, Any]] = None
     worker_id: Optional[str] = None
     leased_at: float = 0.0
     created_at: float = field(default_factory=_now)
@@ -68,6 +77,11 @@ class SandboxJob:
             "work_subdir": self.work_subdir,
             "artifacts": self.artifacts,
             "lease_seconds": self.lease_seconds,
+            "tenant_id": self.tenant_id,
+            "agent_type": self.agent_type,
+            "secret_env": self.secret_env,
+            "nonce": self.nonce,
+            "issued_at": self.issued_at,
         }
 
 
@@ -118,7 +132,9 @@ class SandboxJobQueue:
     def enqueue(self, *, argv: List[str], policy: Optional[Dict[str, Any]] = None,
                 env: Optional[Dict[str, str]] = None, work_subdir: str = "",
                 artifacts: Optional[List[str]] = None,
-                lease_seconds: float = DEFAULT_LEASE_SECONDS) -> SandboxJob:
+                lease_seconds: float = DEFAULT_LEASE_SECONDS,
+                tenant_id: str = "", agent_type: str = "shell",
+                secret_env: Optional[List[str]] = None) -> SandboxJob:
         job = SandboxJob(
             id=str(uuid.uuid4()),
             argv=[str(part) for part in argv],
@@ -127,6 +143,11 @@ class SandboxJobQueue:
             work_subdir=str(work_subdir or ""),
             artifacts=[str(g) for g in (artifacts or [])][:32],
             lease_seconds=float(lease_seconds),
+            tenant_id=str(tenant_id or ""),
+            agent_type=str(agent_type or "shell"),
+            secret_env=[str(n) for n in (secret_env or [])],
+            nonce=secrets.token_hex(16),
+            issued_at=_now(),
         )
         with self._lock:
             self._jobs[job.id] = job
@@ -188,13 +209,15 @@ class SandboxJobQueue:
                 return "signalled"
             return "already finished"
 
-    def finish(self, job_id: str, payload: Dict[str, Any]) -> bool:
+    def finish(self, job_id: str, payload: Dict[str, Any],
+               receipt: Optional[Dict[str, Any]] = None) -> bool:
         with self._lock:
             job = self._jobs.get(job_id)
             if job is None:
                 return False
             job.state = "done"
             job.result = payload
+            job.receipt = receipt
             job.leased_at = _now()
             # Remove from the queue once terminal so it is not re-claimed.
             if job_id in self._queue:
@@ -202,9 +225,42 @@ class SandboxJobQueue:
             self._save()
         return True
 
+    def discard(self, job_id: str) -> bool:
+        with self._lock:
+            job = self._jobs.pop(job_id, None)
+            if job is None:
+                return False
+            if job_id in self._queue:
+                self._queue.remove(job_id)
+            self._save()
+            return True
+
     def get(self, job_id: str) -> Optional[SandboxJob]:
         with self._lock:
             return self._jobs.get(job_id)
+
+    def prune(self, keep_seconds: float = RESULT_TTL_SECONDS) -> int:
+        """Drop terminal jobs whose result has been waiting too long.
+
+        Without this the queue file grows forever: every finished job and its
+        stdout/stderr stay in memory and on disk. Results are meant to be read
+        soon after completion; keeping a TTL bounds both.
+        """
+        cutoff = _now() - keep_seconds
+        removed = 0
+        with self._lock:
+            for job_id, job in list(self._jobs.items()):
+                if job.state not in {"done", "failed"}:
+                    continue
+                finished_at = job.leased_at or job.created_at
+                if finished_at < cutoff:
+                    self._jobs.pop(job_id, None)
+                    if job_id in self._queue:
+                        self._queue.remove(job_id)
+                    removed += 1
+            if removed:
+                self._save()
+        return removed
 
     def stats(self) -> Dict[str, int]:
         with self._lock:

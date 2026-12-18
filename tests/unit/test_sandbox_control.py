@@ -300,3 +300,28 @@ def test_get_job_exposes_receipt_verdict():
     view = client.get(f"/api/v1/sandbox/jobs/{job.id}").json()
     assert view["tenant_id"] == "t-1"
     assert view["receipt"]["verified"] is True
+
+
+@pytest.mark.unit
+def test_prune_drops_old_terminal_jobs(monkeypatch):
+    import time as _t
+
+    queue = sc.SandboxJobQueue()
+    job = queue.enqueue(argv=["/bin/true"])
+    assert queue.claim("w") is not None
+    queue.finish(job.id, {"ok": True})
+    # Pretend the result has been waiting far longer than the TTL.
+    queue._jobs[job.id].leased_at = _t.time() - sc.RESULT_TTL_SECONDS - 60
+    assert queue.prune() == 1
+    assert queue.get(job.id) is None
+
+
+@pytest.mark.unit
+def test_prune_keeps_recent_and_unfinished():
+    queue = sc.SandboxJobQueue()
+    recent = queue.enqueue(argv=["/bin/true"])
+    queue.claim("w")
+    queue.finish(recent.id, {"ok": True})
+    pending = queue.enqueue(argv=["/bin/true"])
+    assert queue.prune() == 0
+    assert queue.get(recent.id) is not None and queue.get(pending.id) is not None

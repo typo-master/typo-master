@@ -69,6 +69,8 @@ async def claim_job(request: ClaimRequest, worker: Dict[str, Any] = Depends(_wor
 
     from fastapi import Response
 
+    # Opportunistic retention: claim traffic is the natural clock for pruning.
+    _queue.prune()
     budget = max(0.0, min(float(request.poll_seconds or 0.0), 25.0))
     deadline = asyncio.get_event_loop().time() + budget
     while True:
@@ -336,6 +338,16 @@ async def cancel_job(job_id: str, _admin: Dict[str, Any] = Depends(require_admin
     if outcome is None:
         raise HTTPException(status_code=404, detail="unknown job")
     return {"ok": True, "outcome": outcome}
+
+
+@router.delete("/jobs/{job_id}")
+async def delete_job(job_id: str, _admin: Dict[str, Any] = Depends(require_admin)):
+    """Drop a finished job (operator housekeeping; results are TTL-pruned too)."""
+    job = _queue.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="unknown job")
+    _queue.discard(job_id)
+    return {"ok": True}
 
 
 @router.get("/health")
