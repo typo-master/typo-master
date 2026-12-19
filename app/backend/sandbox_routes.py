@@ -15,7 +15,8 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Any, Dict, Optional
+import threading
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field
@@ -100,6 +101,37 @@ def _kick_workspace_sync() -> None:
 # worker endpoints (per-worker bearer token)
 # --------------------------------------------------------------------------- #
 
+# A claim that returns immediately (work found, or a 0-second probe) is cheap
+# for one well-behaved worker and abusive at a high rate: a stolen token could
+# spin claim to exhaust CPU and churn the queue. Claims are metered per worker
+# (the token identity), with a generous burst so normal polling never trips it.
+_CLAIM_LOCK = threading.Lock()
+_CLAIM_BUCKET: Dict[str, List[float]] = {}
+_CLAIM_PER_MINUTE = float(os.getenv("SANDBOX_CLAIMS_PER_MINUTE", "240"))
+_CLAIM_MAX_BUCKETS = 4096
+
+
+def _claim_allowed(worker_id: str) -> bool:
+    """Token-bucket per worker. Thread-safe enough for one process (a deque of
+    timestamps under a short lock)."""
+    import time
+
+    now = time.monotonic()
+    with _CLAIM_LOCK:
+        if len(_CLAIM_BUCKET) > _CLAIM_MAX_BUCKETS:
+            cutoff = now - 60
+            for key in list(_CLAIM_BUCKET):
+                bucket = _CLAIM_BUCKET[key]
+                if not bucket or bucket[-1] < cutoff:
+                    _CLAIM_BUCKET.pop(key, None)
+        bucket = _CLAIM_BUCKET.setdefault(worker_id, [])
+        while bucket and bucket[0] < now - 60:
+            bucket.pop(0)
+        if len(bucket) >= _CLAIM_PER_MINUTE:
+            return False
+        bucket.append(now)
+        return True
+
 
 class ClaimRequest(BaseModel):
     worker_id: str = ""
@@ -116,6 +148,8 @@ async def claim_job(request: ClaimRequest, worker: Dict[str, Any] = Depends(_wor
 
     from fastapi import Response
 
+    if not _claim_allowed(worker["worker_id"]):
+        raise HTTPException(status_code=429, detail="claim rate limit exceeded for this worker")
     # Opportunistic retention: claim traffic is the natural clock for pruning.
     _queue.prune()
     budget = max(0.0, min(float(request.poll_seconds or 0.0), 25.0))
