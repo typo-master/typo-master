@@ -182,3 +182,9 @@
 }
 .sbx-receipt.is-ok { color: var(--success); }
 .sbx-receipt.is-bad { color: var(--danger); }
+
+.sbx-fleet { list-style: none; margin: var(--s-100) 0 0; padding: 0; display: flex; flex-direction: column; gap: var(--s-50); }
+.sbx-fleet-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-75); font-size: var(--t-xs); color: var(--ink-muted); }
+.sbx-fleet-name { color: var(--ink); font-family: var(--font-mono); }
+.sbx-fleet-ver { color: var(--ink-faint); }
+.sbx-fleet-caps { flex-basis: 100%; font-family: var(--font-mono); color: var(--ink-faint); padding-left: 16px; }

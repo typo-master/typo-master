@@ -542,6 +542,22 @@ export default function SandboxPage() {
                 任务会留在队列里等待：worker 上线后会领取并执行。
               </p>
             )}
+            {runners?.fleet && runners.fleet.length > 0 && (
+              <ul className="sbx-fleet" aria-label="worker 能力">
+                {runners.fleet.map((row, i) => (
+                  <li key={`${row.label || "worker"}-${i}`} className="sbx-fleet-row">
+                    <span className={`sbx-dot${row.alive ? " is-live" : ""}`} />
+                    <span className="sbx-fleet-name">{row.label || "worker"}</span>
+                    {row.version && <span className="sbx-fleet-ver mono">{row.version}</span>}
+                    <span className="sbx-fleet-caps">
+                      {row.capabilities.length === 0
+                        ? "无能力上报"
+                        : row.capabilities.join(" · ")}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
 
           <div className="sbx-card">

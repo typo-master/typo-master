@@ -193,13 +193,25 @@ async def available_runners(
 
     now = time.time()
     alive = 0
+    fleet: list[dict] = []
     for record in tokens.list_workers():
         if record.get("revoked"):
             continue
-        seen = hello.get(record["worker_id"], {}).get("last_seen")
-        if seen and now - seen < 300:
+        hello_record = hello.get(record["worker_id"], {})
+        seen = hello_record.get("last_seen")
+        is_alive = bool(seen) and now - seen < 300
+        if is_alive:
             alive += 1
+        fleet.append({
+            "label": record.get("label") or "",
+            "alive": is_alive,
+            "capabilities": hello_record.get("capabilities") or [],
+            "version": hello_record.get("version"),
+        })
     return {
         "workers": alive,
+        # Per-worker rows so the page can show what each can actually run
+        # (capabilities) and which version it is; no tokens, no job contents.
+        "fleet": fleet,
         "queue": sandbox_routes_module._queue.stats(),
     }

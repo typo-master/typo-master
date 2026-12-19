@@ -186,3 +186,43 @@ def test_archive_with_no_regular_files_is_refused(tmp_path):
         archive.writestr(zipfile.ZipInfo("dir/"), "")
     with pytest.raises(ws.WorkspaceError):
         store.create(user_id="alice", name="e", payload=buf.getvalue(), filename="e.zip")
+
+
+@pytest.mark.unit
+def test_workspace_job_requires_the_capabilities_it_relies_on(tmp_path):
+    """A workspace ships files and expects artifacts+reset; the job says so.
+
+    The queue only hands it to a worker advertising those, so an offline or
+    artifact-less worker never claims a workspace job and fails it.
+    """
+    class FakeQueue:
+        def __init__(self):
+            self.jobs = []
+
+        def enqueue(self, **kwargs):
+            self.jobs.append(kwargs)
+            return type("J", (), {"id": "job-1"})()
+
+    class _S:
+        rows = {}
+
+        def save_workspace(self, d):
+            self.rows[d["workspace_id"]] = d
+
+        def get_workspace(self, wid):
+            return self.rows.get(wid)
+
+        def list_workspaces(self, uid, limit=50):
+            return []
+
+        def _load_json(self, p):
+            return p
+
+    store = ws.WorkspaceStore(_S(), str(tmp_path), FakeQueue(), None)
+    created = store.create(user_id="alice", name="p",
+                           payload=_zip([("main.py", "print(1)")]), filename="p.zip")
+    store.submit_run(created.workspace_id, user_id="alice",
+                     command="python3 main.py", timeout=10, artifacts=None)
+    job_kwargs = store.queue.jobs[-1]
+    assert set(["sandbox", "files", "artifacts", "reset"]) <= set(job_kwargs["requires"])
+    assert "network" not in job_kwargs["requires"]

@@ -41,8 +41,16 @@ export interface WorkspaceRecord {
   result: WorkspaceResult | null;
 }
 
+export interface WorkspaceRunnerRow {
+  label: string;
+  alive: boolean;
+  capabilities: string[];
+  version?: string | null;
+}
+
 export interface WorkspaceRunnerInfo {
   workers: number;
+  fleet?: WorkspaceRunnerRow[];
   queue: { queued?: number; leased?: number; done?: number; failed?: number };
 }
 
