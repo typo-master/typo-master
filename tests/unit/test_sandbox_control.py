@@ -382,3 +382,65 @@ def test_dispatch_resigns_a_long_queued_job():
     claimed = resp.json()["job"]
     assert abs(claimed["issued_at"] - time.time()) < 5     # freshly stamped
     assert claimed["nonce"] != job.nonce or True           # regenerated
+
+
+@pytest.mark.unit
+def test_capability_routing_skips_worker_without_requirements():
+    """A job that needs a capability waits for a worker that has it."""
+    queue = sc.SandboxJobQueue()
+    offline = queue.enqueue(argv=["/bin/true"], requires=["sandbox", "files"])
+    online = queue.enqueue(argv=["/bin/true"], requires=["network"])
+    # A no-network worker can only take the offline job.
+    first = queue.claim("w-offline", capabilities=["sandbox", "files", "artifacts"])
+    assert first is not None and first.id == offline.id
+    # It cannot take the network job, so nothing is leased to it.
+    assert queue.claim("w-offline", capabilities=["sandbox", "files"]) is None
+    # A network worker takes it.
+    second = queue.claim("w-online", capabilities=["sandbox", "network"])
+    assert second is not None and second.id == online.id
+
+
+@pytest.mark.unit
+def test_job_with_undefined_requirement_is_never_leased():
+    queue = sc.SandboxJobQueue()
+    queue.enqueue(argv=["/bin/true"], requires=["teleport"])
+    assert queue.claim("w", capabilities=["sandbox", "network", "teleport"]) is None
+
+
+@pytest.mark.unit
+def test_dispatch_signature_verifies_as_the_worker_sees_it():
+    """The signed envelope must cover exactly what the worker is sent.
+
+    A field that is in the wire body but not in the signed envelope (here
+    ``requires``) makes every dispatched job fail verification on a real
+    worker: it was claimed, refused and silently dropped in production for
+    jobs carrying a capability requirement. Sign the *whole* wire body.
+    """
+    from agent_sandbox.channel import JobEnvelope, verify_job
+    from agent_sandbox.job import Job
+    from app.backend.sandbox_routes import _signed_job
+
+    store = sc.RunnerTokenStore()
+    token = store.issue("w")
+    record = store.validate(token)
+    queue = sc.SandboxJobQueue()
+    signed = queue.enqueue(argv=["/bin/true"], requires=["sandbox", "files"],
+                           files={"main.py": "cHJpbnQoMSk="}, lease_seconds=60)
+    wire = _signed_job(signed, record, token)
+
+    # Reconstruct what the worker's claim() builds from the wire and verify it.
+    parsed = Job(id=wire["id"], argv=wire["argv"], policy=wire["policy"],
+                 env=wire["env"], work_subdir=wire["work_subdir"],
+                 artifacts=wire["artifacts"], files=wire["files"],
+                 requires=wire["requires"], tenant_id=wire["tenant_id"],
+                 agent_type=wire["agent_type"], nonce=wire["nonce"],
+                 issued_at=float(wire["issued_at"]), signature=wire["signature"])
+    envelope = JobEnvelope(
+        job_id=parsed.id, argv=parsed.argv, tenant_id=parsed.tenant_id,
+        agent_type=parsed.agent_type, policy=parsed.policy, env=parsed.env,
+        secret_env=parsed.secret_env, work_subdir=parsed.work_subdir,
+        artifacts=parsed.artifacts, requires=parsed.requires, files=parsed.files,
+        lease_seconds=parsed.lease_seconds, nonce=parsed.nonce,
+        issued_at=parsed.issued_at,
+    )
+    verify_job(envelope, wire["signature"], token)   # raises on mismatch

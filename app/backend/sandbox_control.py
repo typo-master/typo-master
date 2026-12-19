@@ -28,6 +28,30 @@ from src.agent_framework.logger import get_logger
 
 logger = get_logger(__name__)
 
+
+# The closed capability set, mirrored from ``agent_sandbox.capabilities`` as
+# data (not imported): a worker cannot widen routing by exporting a new name,
+# and a job cannot ask for something the protocol does not define. Keep the two
+# lists identical; the workspace flow depends on sandbox/files/artifacts/reset.
+KNOWN_CAPABILITIES = frozenset({"sandbox", "files", "artifacts", "reset", "network"})
+
+
+def satisfies(advertised, requires) -> bool:
+    """Whether a worker's capabilities cover a job's requirements.
+
+    Both directions are closed-set: an undefined *requirement* never matches
+    (the job waits), and an undefined *advertised* capability is ignored (a
+    worker cannot claim a job by inventing a label).
+    """
+    need = {str(r) for r in (requires or [])}
+    if not need:
+        return True
+    if not need <= KNOWN_CAPABILITIES:
+        return False
+    have = {str(c) for c in (advertised or []) if str(c) in KNOWN_CAPABILITIES}
+    return need <= have
+
+
 # How long a claimed job stays leased before another worker may take it.
 DEFAULT_LEASE_SECONDS = 60.0
 # How long a finished job's result is kept for the caller to pick up.
@@ -61,6 +85,9 @@ class SandboxJob:
     secret_env: List[str] = field(default_factory=list)
     nonce: str = ""
     issued_at: float = 0.0
+    # Closed capability set this job needs (e.g. ["network"]). A worker that
+    # does not advertise every requirement never receives the job.
+    requires: List[str] = field(default_factory=list)
     lease_seconds: float = DEFAULT_LEASE_SECONDS
     state: str = "queued"          # queued | leased | done | failed
     # Receipt the worker sent back (worker_id, tenant, nonce, signature).
@@ -85,6 +112,7 @@ class SandboxJob:
             "tenant_id": self.tenant_id,
             "agent_type": self.agent_type,
             "secret_env": self.secret_env,
+            "requires": self.requires,
             "nonce": self.nonce,
             "issued_at": self.issued_at,
         }
@@ -140,7 +168,8 @@ class SandboxJobQueue:
                 files: Optional[Dict[str, str]] = None,
                 lease_seconds: float = DEFAULT_LEASE_SECONDS,
                 tenant_id: str = "", agent_type: str = "shell",
-                secret_env: Optional[List[str]] = None) -> SandboxJob:
+                secret_env: Optional[List[str]] = None,
+                requires: Optional[List[str]] = None) -> SandboxJob:
         job = SandboxJob(
             id=str(uuid.uuid4()),
             argv=[str(part) for part in argv],
@@ -153,6 +182,7 @@ class SandboxJobQueue:
             tenant_id=str(tenant_id or ""),
             agent_type=str(agent_type or "shell"),
             secret_env=[str(n) for n in (secret_env or [])],
+            requires=[str(r) for r in (requires or [])],
             nonce=secrets.token_hex(16),
             issued_at=_now(),
         )
@@ -162,19 +192,26 @@ class SandboxJobQueue:
             self._save()
         return job
 
-    def claim(self, worker_id: str) -> Optional[SandboxJob]:
-        """Take the oldest available job, or None.
+    def claim(self, worker_id: str, capabilities: Optional[List[str]] = None) -> Optional[SandboxJob]:
+        """Take the oldest available job this worker is able to run, or None.
 
         A leased job that stopped heartbeating ("stale") becomes claimable again:
         its entry stays in the queue rather than being removed on claim, so a
         worker that dies mid-job does not lose the work.
+
+        ``capabilities`` is the worker's current advertised set (from its claim
+        request). A job that declares ``requires`` is skipped — left queued for
+        a worker that has them — never handed over and refused after the fact.
         """
+        have = set(capabilities or [])
         with self._lock:
             now = _now()
             for job_id in list(self._queue):
                 job = self._jobs.get(job_id)
                 if job is None or job.state in {"done", "failed"}:
                     self._queue.remove(job_id)
+                    continue
+                if not satisfies(have, job.requires):
                     continue
                 stale = job.state == "leased" and now - job.leased_at > job.lease_seconds * 2
                 if job.state == "queued" or stale:

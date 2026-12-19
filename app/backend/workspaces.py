@@ -447,6 +447,9 @@ class WorkspaceStore:
                 tenant_id=str(user_id),
                 agent_type="shell",
                 secret_env=[],
+                # This flow ships files in the job body and always runs offline;
+                # only a worker that advertises exactly that gets the job.
+                requires=["sandbox", "files", "artifacts", "reset"],
             )
         except Exception as exc:  # noqa: BLE001 - queue persistence issues surface
             raise WorkspaceError(f"could not submit the job: {exc}") from exc

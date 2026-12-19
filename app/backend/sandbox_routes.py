@@ -104,6 +104,8 @@ def _kick_workspace_sync() -> None:
 class ClaimRequest(BaseModel):
     worker_id: str = ""
     poll_seconds: float = 0.0
+    # The worker's current capability set; the queue routes on it.
+    capabilities: list[str] = Field(default_factory=list)
 
 
 @router.post("/jobs/claim")
@@ -119,7 +121,8 @@ async def claim_job(request: ClaimRequest, worker: Dict[str, Any] = Depends(_wor
     budget = max(0.0, min(float(request.poll_seconds or 0.0), 25.0))
     deadline = asyncio.get_event_loop().time() + budget
     while True:
-        job = _queue.claim(request.worker_id or worker["worker_id"])
+        job = _queue.claim(request.worker_id or worker["worker_id"],
+                           capabilities=request.capabilities or None)
         if job is not None:
             return {"job": _signed_job(job, worker, worker["_token"])}
         if asyncio.get_event_loop().time() >= deadline:
@@ -159,6 +162,7 @@ def _signed_job(job, worker_record: Dict[str, Any], token: str) -> Dict[str, Any
         agent_type=job.agent_type, policy=job.policy, env=job.env,
         secret_env=job.secret_env, work_subdir=job.work_subdir,
         artifacts=getattr(job, "artifacts", []),
+        requires=getattr(job, "requires", []),
         files=getattr(job, "files", {}),
         lease_seconds=job.lease_seconds,
         nonce=job.nonce, issued_at=job.issued_at,
@@ -342,6 +346,9 @@ async def list_runners(_admin: Dict[str, Any] = Depends(require_admin)):
             "bwrap_version": hello.get("bwrap_version"),
             "concurrency": hello.get("concurrency"),
             "sandbox_available": hello.get("sandbox_available"),
+            # What this worker can take; the queue routes on the same set it
+            # sends with each claim, so this is the operator's view of it.
+            "capabilities": hello.get("capabilities") or [],
         })
     return {"runners": runners, "queue": _queue.stats()}
 
@@ -366,6 +373,9 @@ class SubmitJobRequest(BaseModel):
     tenant_id: str = ""
     agent_type: str = "shell"
     secret_env: list[str] = Field(default_factory=list, max_length=32)
+    # Closed capability set the job needs; the queue only hands it to a worker
+    # whose hello/claim advertised every requirement.
+    requires: list[str] = Field(default_factory=list, max_length=8)
 
 
 @router.post("/jobs")
@@ -377,6 +387,7 @@ async def submit_job(request: SubmitJobRequest,
         work_subdir=request.work_subdir, artifacts=request.artifacts,
         lease_seconds=request.lease_seconds, tenant_id=tenant,
         agent_type=request.agent_type, secret_env=request.secret_env,
+        requires=request.requires,
     )
     return {"job_id": job.id, "state": job.state}
 
