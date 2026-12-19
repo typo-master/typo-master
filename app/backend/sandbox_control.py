@@ -92,7 +92,11 @@ class SandboxJob:
     state: str = "queued"          # queued | leased | done | failed
     # Receipt the worker sent back (worker_id, tenant, nonce, signature).
     receipt: Optional[Dict[str, Any]] = None
+    # ``worker_id`` is the token's identity — the authority. A worker may
+    # self-report a stable machine id ("runtime id"), and it is kept here for
+    # display and audit only: it never authorizes anything.
     worker_id: Optional[str] = None
+    worker_runtime_id: str = ""
     leased_at: float = 0.0
     created_at: float = field(default_factory=_now)
     result: Optional[Dict[str, Any]] = None
@@ -192,7 +196,8 @@ class SandboxJobQueue:
             self._save()
         return job
 
-    def claim(self, worker_id: str, capabilities: Optional[List[str]] = None) -> Optional[SandboxJob]:
+    def claim(self, worker_id: str, capabilities: Optional[List[str]] = None,
+              runtime_id: str = "") -> Optional[SandboxJob]:
         """Take the oldest available job this worker is able to run, or None.
 
         A leased job that stopped heartbeating ("stale") becomes claimable again:
@@ -216,6 +221,10 @@ class SandboxJobQueue:
                 stale = job.state == "leased" and now - job.leased_at > job.lease_seconds * 2
                 if job.state == "queued" or stale:
                     job.state, job.worker_id, job.leased_at = "leased", worker_id, now
+                    # Display-only: what the worker calls itself. The lease is
+                    # bound to ``worker_id`` (the token), so a body field cannot
+                    # impersonate another worker's lease.
+                    job.worker_runtime_id = str(runtime_id or "")
                     self._save()
                     return job
         return None

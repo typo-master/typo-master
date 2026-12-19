@@ -121,8 +121,12 @@ async def claim_job(request: ClaimRequest, worker: Dict[str, Any] = Depends(_wor
     budget = max(0.0, min(float(request.poll_seconds or 0.0), 25.0))
     deadline = asyncio.get_event_loop().time() + budget
     while True:
-        job = _queue.claim(request.worker_id or worker["worker_id"],
-                           capabilities=request.capabilities or None)
+        # The lease is bound to the *token's* worker id. ``request.worker_id``
+        # is the id the worker calls itself; it is display-only (``runtime_id``)
+        # and can never authorize anything on another worker's behalf.
+        job = _queue.claim(worker["worker_id"],
+                           capabilities=request.capabilities or None,
+                           runtime_id=request.worker_id)
         if job is not None:
             return {"job": _signed_job(job, worker, worker["_token"])}
         if asyncio.get_event_loop().time() >= deadline:
@@ -174,7 +178,9 @@ def _signed_job(job, worker_record: Dict[str, Any], token: str) -> Dict[str, Any
 @router.post("/jobs/{job_id}/heartbeat")
 async def heartbeat(job_id: str, request: HeartbeatRequest,
                     worker: Dict[str, Any] = Depends(_worker_from_header)):
-    directive = _queue.heartbeat(job_id, request.worker_id or worker["worker_id"])
+    # Bound to the token, not to a body-supplied id: self-reporting another
+    # worker's id must not extend (or cancel) a lease it does not own.
+    directive = _queue.heartbeat(job_id, worker["worker_id"])
     if directive is None:
         raise HTTPException(status_code=404, detail="job not leased to this worker")
     return {"ok": True, "directive": directive}
@@ -213,10 +219,24 @@ async def report_result(job_id: str, request: ResultRequest,
     job = _queue.get(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="unknown job")
+    # Only the worker that holds the lease may report on it. Without this, any
+    # valid token could complete another worker's job: the forged payload was
+    # stored (flagged unverified) and the real worker's genuine result was then
+    # refused with 404 — attacker-chosen output reaching the user.
+    if job.worker_id != worker["worker_id"]:
+        raise HTTPException(status_code=403, detail="job is not leased to this worker")
+    if job.state in {"done", "failed"}:
+        raise HTTPException(status_code=409, detail="job already finished")
     # Verify the worker's receipt: signed with this worker's key, for this job,
-    # for the nonce the control plane issued. A forged or replayed result is
-    # stored but flagged, never silently trusted.
+    # for the nonce the control plane issued. A result whose signature does not
+    # verify is refused outright; it must never complete (and thereby discard)
+    # a real job. Replay/tamper is an attack, not a transient error to store.
     receipt_note = _verify_receipt(job, payload, worker["_token"])
+    if not receipt_note["verified"]:
+        raise HTTPException(
+            status_code=400,
+            detail=f"result receipt did not verify: {'; '.join(receipt_note['problems'])}",
+        )
     if not _queue.finish(job_id, payload, receipt=receipt_note):
         raise HTTPException(status_code=404, detail="unknown job")
     # A workspace row that mirrors this job should converge immediately rather

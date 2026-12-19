@@ -8,6 +8,21 @@ from app.backend import sandbox_control as sc
 from app.backend import sandbox_routes as sr
 
 
+@pytest.fixture(autouse=True)
+def _reset_control_plane():
+    """Every test starts with an empty queue and no workers.
+
+    The route module owns process-wide singletons; without this, a job queued
+    by an earlier test is claimed by a later one and the assertion fails for a
+    reason that has nothing to do with the behaviour under test.
+    """
+    sr._queue = sc.SandboxJobQueue()
+    sr._tokens = sc.RunnerTokenStore()
+    sr._bootstrap.clear()
+    sr._worker_hello.clear()
+    yield
+
+
 
 def _signed_result(job, token, *, ok=True, rc=0, stdout="", stderr="", artifacts=None):
     """Build the receipt a real worker would send."""
@@ -227,10 +242,11 @@ def test_forged_receipt_is_flagged_not_trusted():
     forged = _signed_result(job, token, stdout="ok")
     forged["stdout"] = "tampered"           # payload changed after signing
     r = client.post(f"/api/v1/sandbox/jobs/{job.id}/result", json=forged, headers=auth)
-    assert r.status_code == 200             # stored, but not trusted
-    assert r.json()["receipt_verified"] is False
-    note = sr._queue.get(job.id).receipt
-    assert "signature mismatch" in " ".join(note["problems"])
+    # A receipt that does not verify is refused outright: storing it would let
+    # a forged payload complete (and discard) the real job.
+    assert r.status_code == 400
+    assert "mismatch" in r.json()["detail"]
+    assert sr._queue.get(job.id).state == "leased"
 
 
 @pytest.mark.unit
