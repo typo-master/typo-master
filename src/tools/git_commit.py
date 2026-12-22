@@ -15,6 +15,43 @@ from ..agent_framework.logger import get_logger
 logger = get_logger(__name__)
 
 
+def _git_in_sandbox(repo_path: str, args: list, *, network: bool = False):
+    """Run a git command on an untrusted work tree inside the process sandbox.
+
+    Commit/amend/signed all execute the repository's hooks and filters; left on
+    the host they are remote code execution from a cloned repo. Raises
+    ``subprocess.CalledProcessError`` on failure; returns the process result.
+    """
+    from ..agent_framework.sandbox import SandboxPolicy, run
+
+    policy = SandboxPolicy(
+        read_roots=[repo_path], write_dir=repo_path, network=network, timeout=180,
+        env={"PATH": "/usr/bin:/bin", "HOME": "/tmp", "GIT_TERMINAL_PROMPT": "0"},
+    )
+    from ..web3_typo_hunter.core.repo_workspace import GIT_NO_REPO_PROGRAMS
+
+    result = run(
+        [
+            "git",
+            # Hooks + fsmonitor/sshCommand/askPass/credential helpers: programs
+            # the repository's own .git/config can make git execute.
+            *GIT_NO_REPO_PROGRAMS,
+            "-c", "protocol.https.allow=always",
+            # The sandbox has no git identity (HOME=/tmp, configs cleared); a
+            # committer must still be named. --author stays separate.
+            "-c", "user.name=typomaster",
+            "-c", "user.email=typomaster@localhost",
+            *args,
+        ],
+        policy, cwd=repo_path,
+    )
+    if not result.ok:
+        raise subprocess.CalledProcessError(
+            result.returncode, args, output=result.stdout, stderr=result.stderr
+        )
+    return result
+
+
 @tool(
     name="git_commit_with_author",
     description="Commit changes with author information",
@@ -58,12 +95,7 @@ async def git_commit_with_author(
             f"--author={author_name} <{author_email}>"
         ]
         
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            check=True
-        )
+        result = _git_in_sandbox(repo_path, cmd[3:])
         
         logger.info(f"Commit successful: {message}")
         return ToolResult(
@@ -114,7 +146,7 @@ async def git_commit_amend(
         if message:
             cmd = ["git", "-C", repo_path, "commit", "--amend", "-m", message]
         
-        subprocess.run(cmd, capture_output=True, text=True, check=True)
+        _git_in_sandbox(repo_path, cmd[3:])
         
         logger.info("Commit amended successfully")
         return ToolResult(success=True, data={"amended": True})
@@ -159,12 +191,7 @@ async def git_get_commit_info(
             ref
         ]
         
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            check=True
-        )
+        result = _git_in_sandbox(repo_path, cmd[3:])
         
         parts = result.stdout.strip().split("|")
         commit_info = {
@@ -217,7 +244,7 @@ async def git_commit_signed(
         if gpg_key_id:
             cmd = ["git", "-C", repo_path, "commit", f"-S{gpg_key_id}", "-m", message]
         
-        subprocess.run(cmd, capture_output=True, text=True, check=True)
+        _git_in_sandbox(repo_path, cmd[3:])
         
         logger.info("Signed commit created")
         return ToolResult(success=True, data={"signed": True})

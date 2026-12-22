@@ -4,6 +4,7 @@ Git Tools - Git Operations
 This module provides tools for Git operations.
 """
 
+import asyncio
 import os
 import subprocess
 from typing import Any, Dict, List, Optional
@@ -29,15 +30,16 @@ class GitOperations:
     
     def _run_git_command(self, *args: str) -> str:
         """
-        Run a git command
-        
-        Args:
-            *args: Git command arguments
-            
-        Returns:
-            Command output
+        Run a git command **inside the process sandbox**.
+
+        Git operations on an untrusted work tree execute repository hooks and
+        smudge/clean filters; running them in the backend process is remote
+        code execution. The repo tree is the only writable path, hooks are
+        disabled on the command line, and network is off unless the command
+        is a clone/fetch/pull/push.
         """
-        cmd = ["git"] + list(args)
+        from ..agent_framework.sandbox import SandboxPolicy, run
+
         # Use a safe working directory. For clone operations the target repo path
         # may not exist yet, so fallback to an existing parent/current directory.
         if self.repo_path.exists():
@@ -47,15 +49,29 @@ class GitOperations:
         else:
             cwd = Path(".")
 
-        result = subprocess.run(
-            cmd,
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            check=True
+        verb = args[0] if args else ""
+        needs_net = verb in {"clone", "fetch", "pull", "push", "ls-remote"}
+        from ..web3_typo_hunter.core.repo_workspace import GIT_NO_REPO_PROGRAMS
+
+        cmd = [
+            "git",
+            # Hooks + fsmonitor/sshCommand/askPass/credential helpers: all of
+            # them are programs the repository's config can make git run.
+            *GIT_NO_REPO_PROGRAMS,
+            "-c", "protocol.https.allow=always",
+            *args,
+        ]
+        policy = SandboxPolicy(
+            read_roots=[str(cwd)], write_dir=str(cwd), network=needs_net,
+            timeout=300,
+            env={"PATH": "/usr/bin:/bin", "HOME": "/tmp", "GIT_TERMINAL_PROMPT": "0"},
         )
+        result = run(cmd, policy, cwd=str(cwd))
+        if not result.ok:
+            raise subprocess.CalledProcessError(
+                result.returncode, cmd, output=result.stdout, stderr=result.stderr
+            )
         return result.stdout
-    
     def clone(self, url: str, destination: Optional[str] = None) -> str:
         """
         Clone a repository
@@ -236,16 +252,27 @@ async def git_clone(
 ) -> str:
     """
     Clone a Git repository
-    
+
     Args:
         url: Repository URL
         destination: Destination path
-        
+
     Returns:
         Cloned repository path
     """
+    from ..agent_framework.permissions import (
+        is_permission_allowed,
+        get_permission_denial_message,
+    )
+
+    # Called directly by the workflow rather than through the tool registry, so
+    # the registry's permission check never runs for it. Refuse here instead of
+    # letting a disabled git_clone reach the network.
+    if not is_permission_allowed("git_clone"):
+        raise PermissionError(get_permission_denial_message("git_clone"))
+
     git = GitOperations(destination or "./temp_repo")
-    return git.clone(url, destination)
+    return await asyncio.to_thread(git.clone, url, destination)
 
 
 @tool(
@@ -271,7 +298,7 @@ async def git_checkout(
         branch: Branch name
     """
     git = GitOperations(repo_path)
-    git.checkout(branch)
+    await asyncio.to_thread(git.checkout, branch)
 
 
 @tool(
@@ -299,7 +326,7 @@ async def git_create_branch(
         base: Base branch
     """
     git = GitOperations(repo_path)
-    git.create_branch(branch, base)
+    await asyncio.to_thread(git.create_branch, branch, base)
 
 
 @tool(
@@ -325,7 +352,7 @@ async def git_add(
         files: Files to stage
     """
     git = GitOperations(repo_path)
-    git.add(*files)
+    await asyncio.to_thread(git.add, *files)
 
 
 @tool(
@@ -351,7 +378,7 @@ async def git_commit(
         message: Commit message
     """
     git = GitOperations(repo_path)
-    git.commit(message)
+    await asyncio.to_thread(git.commit, message)
 
 
 @tool(
@@ -379,7 +406,7 @@ async def git_push(
         branch: Branch name
     """
     git = GitOperations(repo_path)
-    git.push(remote, branch)
+    await asyncio.to_thread(git.push, remote, branch)
 
 
 @tool(
@@ -406,7 +433,7 @@ async def git_get_current_branch(
         Branch name
     """
     git = GitOperations(repo_path)
-    return git.get_current_branch()
+    return await asyncio.to_thread(git.get_current_branch)
 
 
 @tool(
@@ -433,7 +460,7 @@ async def git_get_changes(
         Dictionary with staged and unstaged files
     """
     git = GitOperations(repo_path)
-    return git.get_file_changes()
+    return await asyncio.to_thread(git.get_file_changes)
 
 
 @tool(
@@ -462,7 +489,7 @@ async def git_get_file_content(
         File content
     """
     git = GitOperations(repo_path)
-    return git.get_file_content(file_path)
+    return await asyncio.to_thread(git.get_file_content, file_path)
 
 
 @tool(
@@ -494,4 +521,4 @@ async def git_update_file(
         content: New content
     """
     git = GitOperations(repo_path)
-    git.update_file(file_path, content)
+    await asyncio.to_thread(git.update_file, file_path, content)
