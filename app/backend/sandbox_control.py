@@ -33,7 +33,8 @@ logger = get_logger(__name__)
 # data (not imported): a worker cannot widen routing by exporting a new name,
 # and a job cannot ask for something the protocol does not define. Keep the two
 # lists identical; the workspace flow depends on sandbox/files/artifacts/reset.
-KNOWN_CAPABILITIES = frozenset({"sandbox", "files", "artifacts", "reset", "network"})
+KNOWN_CAPABILITIES = frozenset({"sandbox", "files", "artifacts", "reset",
+                                "network", "net-isolated"})
 
 
 def satisfies(advertised, requires) -> bool:

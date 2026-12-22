@@ -449,6 +449,8 @@ class WorkspaceStore:
                 secret_env=[],
                 # This flow ships files in the job body and always runs offline;
                 # only a worker that advertises exactly that gets the job.
+                # `net-isolated` is not required: the job asks for no network at
+                # all, so it is already in an empty network namespace.
                 requires=["sandbox", "files", "artifacts", "reset"],
             )
         except Exception as exc:  # noqa: BLE001 - queue persistence issues surface
