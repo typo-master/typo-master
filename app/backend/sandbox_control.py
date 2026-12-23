@@ -323,6 +323,21 @@ class SandboxJobQueue:
                 counts[job.state] = counts.get(job.state, 0) + 1
             return counts
 
+    def tenant_active_count(self, tenant_id: str) -> int:
+        """Jobs from this tenant that are still queued or leased.
+
+        The workspace API uses it as a per-user concurrency gate: with no
+        global limiter, one account submitting many workspaces could otherwise
+        occupy every worker slot at once.
+        """
+        if not tenant_id:
+            return 0
+        with self._lock:
+            return sum(
+                1 for job in self._jobs.values()
+                if job.tenant_id == tenant_id and job.state in {"queued", "leased"}
+            )
+
     def sweep(self) -> int:
         """Requeue leased jobs whose worker stopped heartbeating.
 

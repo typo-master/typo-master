@@ -226,3 +226,108 @@ def test_workspace_job_requires_the_capabilities_it_relies_on(tmp_path):
     job_kwargs = store.queue.jobs[-1]
     assert set(["sandbox", "files", "artifacts", "reset"]) <= set(job_kwargs["requires"])
     assert "network" not in job_kwargs["requires"]
+
+
+class _QuotaStorage:
+    """Minimal storage with the per-user counter the quota uses."""
+
+    def __init__(self, rows=None):
+        self.rows = rows or {}
+        self.counts = {}
+
+    def count_user_workspaces(self, user_id, statuses=None):
+        return self.counts.get(user_id, 0)
+
+    def save_workspace(self, d):
+        self.rows[d["workspace_id"]] = d
+
+    def get_workspace(self, wid):
+        return self.rows.get(wid)
+
+    def list_workspaces(self, uid, limit=50):
+        return []
+
+    def list_workspaces_by_status(self, statuses):
+        return []
+
+    def delete_workspace(self, wid):
+        return bool(self.rows.pop(wid, None))
+
+    def _load_json(self, p):
+        return p
+
+
+class _QuotaQueue:
+    def __init__(self, active=0):
+        self.active = active
+        self.jobs = []
+
+    def enqueue(self, **kwargs):
+        self.jobs.append(kwargs)
+        return type("J", (), {"id": "j1"})()
+
+    def tenant_active_count(self, tenant_id):
+        return self.active
+
+    def cancel(self, job_id):
+        return "dropped"
+
+    def discard(self, job_id):
+        return True
+
+    def get(self, job_id):
+        return None
+
+
+@pytest.mark.unit
+def test_workspace_count_quota_is_enforced(tmp_path, monkeypatch):
+    monkeypatch.setattr(ws, "MAX_WORKSPACES_PER_USER", 3)
+    storage = _QuotaStorage()
+    store = ws.WorkspaceStore(storage, str(tmp_path), _QuotaQueue(), None)
+    storage.counts["alice"] = 3
+    with pytest.raises(ws.WorkspaceError) as exc:
+        store.create(user_id="alice", name="p", payload=_zip([("a", "x")]),
+                     filename="p.zip")
+    assert "limit reached" in str(exc.value)
+    # Another user is unaffected.
+    storage.counts["bob"] = 0
+    created = store.create(user_id="bob", name="p", payload=_zip([("a", "x")]),
+                           filename="p.zip")
+    assert created.user_id == "bob"
+
+
+@pytest.mark.unit
+def test_active_run_quota_is_enforced(tmp_path, monkeypatch):
+    monkeypatch.setattr(ws, "MAX_ACTIVE_RUNS_PER_USER", 1)
+    storage = _QuotaStorage()
+    queue = _QuotaQueue(active=1)
+    store = ws.WorkspaceStore(storage, str(tmp_path), queue, None)
+    created = store.create(user_id="alice", name="p",
+                           payload=_zip([("main.py", "print(1)")]), filename="p.zip")
+    with pytest.raises(ws.WorkspaceError) as exc:
+        store.submit_run(created.workspace_id, user_id="alice",
+                         command="python3 main.py", timeout=10, artifacts=None)
+    assert "too many runs in flight" in str(exc.value)
+
+
+@pytest.mark.unit
+def test_daily_run_window_is_enforced(tmp_path, monkeypatch):
+    monkeypatch.setattr(ws, "MAX_ACTIVE_RUNS_PER_USER", 0)
+    monkeypatch.setattr(ws, "MAX_RUNS_PER_DAY_PER_USER", 2)
+    storage = _QuotaStorage()
+    store = ws.WorkspaceStore(storage, str(tmp_path), _QuotaQueue(), None)
+    created = store.create(user_id="carol", name="p",
+                           payload=_zip([("main.py", "print(1)")]), filename="p.zip")
+    window = ws.get_run_window()
+    window._events.clear()
+    for _ in range(2):
+        # A finished run leaves the row "done", so the next submission is allowed.
+        row = storage.get_workspace(created.workspace_id)
+        row["status"] = "done"
+        store.submit_run(created.workspace_id, user_id="carol",
+                         command="python3 main.py", timeout=10, artifacts=None)
+    storage.get_workspace(created.workspace_id)["status"] = "done"
+    with pytest.raises(ws.WorkspaceError) as exc:
+        store.submit_run(created.workspace_id, user_id="carol",
+                         command="python3 main.py", timeout=10, artifacts=None)
+    assert "daily run limit" in str(exc.value)

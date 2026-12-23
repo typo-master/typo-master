@@ -130,12 +130,192 @@ class MySQLStorage:
                       created_at DATETIME(6) NOT NULL,
                       last_login_at DATETIME(6) NOT NULL,
                       is_active TINYINT(1) NOT NULL DEFAULT 1,
+                      github_token_encrypted TEXT NULL,
+                      github_scopes VARCHAR(512) NOT NULL DEFAULT '',
                       INDEX idx_users_github_id (github_id),
                       INDEX idx_users_username (username)
                     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
                     """
                 )
+                self._ensure_user_token_columns(cursor)
+                cursor.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS github_accounts (
+                      account_id VARCHAR(64) NOT NULL PRIMARY KEY,
+                      user_id VARCHAR(64) NOT NULL,
+                      github_id BIGINT NOT NULL,
+                      username VARCHAR(128) NOT NULL,
+                      display_name VARCHAR(256) NOT NULL DEFAULT '',
+                      avatar_url VARCHAR(512) NOT NULL DEFAULT '',
+                      token_encrypted TEXT NULL,
+                      scopes VARCHAR(512) NOT NULL DEFAULT '',
+                      credential_type VARCHAR(32) NOT NULL DEFAULT 'oauth_app',
+                      credential_level VARCHAR(32) NOT NULL DEFAULT 'broad',
+                      refresh_token_encrypted TEXT NULL,
+                      token_expires_at DATETIME(6) NULL,
+                      is_primary TINYINT(1) NOT NULL DEFAULT 0,
+                      created_at DATETIME(6) NOT NULL,
+                      last_used_at DATETIME(6) NULL,
+                      UNIQUE KEY uniq_user_github (user_id, github_id),
+                      UNIQUE KEY uniq_github_id (github_id),
+                      INDEX idx_accounts_user (user_id)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                    """
+                )
+                self._ensure_account_credential_columns(cursor)
+                self._ensure_active_account_column(cursor)
+                cursor.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS llm_usage (
+                      id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                      user_id VARCHAR(64) NULL,
+                      conversation_id VARCHAR(64) NULL,
+                      source VARCHAR(16) NOT NULL,
+                      model VARCHAR(128) NOT NULL,
+                      input_tokens BIGINT NOT NULL DEFAULT 0,
+                      output_tokens BIGINT NOT NULL DEFAULT 0,
+                      total_tokens BIGINT NOT NULL DEFAULT 0,
+                      amount_usd DECIMAL(14,8) NULL,
+                      key_fingerprint VARCHAR(64) NOT NULL DEFAULT '',
+                      created_at DATETIME(6) NOT NULL,
+                      INDEX idx_llm_usage_user_created (user_id, created_at),
+                      INDEX idx_llm_usage_created (created_at)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                    """
+                )
+                cursor.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS sandbox_workspaces (
+                      workspace_id VARCHAR(64) NOT NULL PRIMARY KEY,
+                      user_id VARCHAR(64) NOT NULL,
+                      name VARCHAR(128) NOT NULL DEFAULT '',
+                      status VARCHAR(16) NOT NULL,
+                      job_id VARCHAR(64) NOT NULL DEFAULT '',
+                      worker_id VARCHAR(128) NULL,
+                      file_count INT NOT NULL DEFAULT 0,
+                      command TEXT NULL,
+                      timeout DOUBLE NOT NULL DEFAULT 300,
+                      cancel_requested TINYINT(1) NOT NULL DEFAULT 0,
+                      result_json LONGTEXT NULL,
+                      error_text TEXT NULL,
+                      created_at DATETIME(6) NOT NULL,
+                      updated_at DATETIME(6) NOT NULL,
+                      INDEX idx_workspaces_user_updated (user_id, updated_at),
+                      INDEX idx_workspaces_status (status)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                    """
+                )
             conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _ensure_account_credential_columns(cursor) -> None:
+        """Add credential-type / granularity / refresh columns to github_accounts."""
+        cursor.execute(
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'github_accounts'"
+        )
+        existing = {row["COLUMN_NAME"] for row in cursor.fetchall()}
+        additions = {
+            "credential_type": "VARCHAR(32) NOT NULL DEFAULT 'oauth_app'",
+            "credential_level": "VARCHAR(32) NOT NULL DEFAULT 'broad'",
+            "refresh_token_encrypted": "TEXT NULL",
+            "token_expires_at": "DATETIME(6) NULL",
+        }
+        for column, ddl in additions.items():
+            if column not in existing:
+                cursor.execute(f"ALTER TABLE github_accounts ADD COLUMN {column} {ddl}")
+
+    @staticmethod
+    def _ensure_active_account_column(cursor) -> None:
+        """users.active_github_account_id — which bound GitHub account to use."""
+        cursor.execute(
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users'"
+        )
+        existing = {row["COLUMN_NAME"] for row in cursor.fetchall()}
+        if "active_github_account_id" not in existing:
+            cursor.execute(
+                "ALTER TABLE users ADD COLUMN active_github_account_id VARCHAR(64) NULL"
+            )
+
+    @staticmethod
+    def _ensure_user_token_columns(cursor) -> None:
+        """Add the encrypted-token columns to an existing users table (idempotent)."""
+        cursor.execute(
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users'"
+        )
+        existing = {row["COLUMN_NAME"] for row in cursor.fetchall()}
+        if "github_token_encrypted" not in existing:
+            cursor.execute("ALTER TABLE users ADD COLUMN github_token_encrypted TEXT NULL")
+        if "github_scopes" not in existing:
+            cursor.execute(
+                "ALTER TABLE users ADD COLUMN github_scopes VARCHAR(512) NOT NULL DEFAULT ''"
+            )
+
+    def record_llm_usage(self, record: Dict[str, Any]) -> int:
+        """Persist one metered platform LLM call. Returns the new row id."""
+        if not record.get("platform_funded"):
+            # BYOK calls are paid at the user's own provider; nothing to bill.
+            return 0
+        conn = self._connect()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    """
+                    INSERT INTO llm_usage (
+                      user_id, conversation_id, source, model,
+                      input_tokens, output_tokens, total_tokens,
+                      amount_usd, key_fingerprint, created_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        record.get("user_id"),
+                        record.get("conversation_id") or None,
+                        str(record.get("source") or "platform"),
+                        str(record.get("model") or ""),
+                        int(record.get("input_tokens") or 0),
+                        int(record.get("output_tokens") or 0),
+                        int(record.get("total_tokens") or 0),
+                        record.get("amount_usd"),
+                        str(record.get("key_fingerprint") or ""),
+                        datetime.now(timezone.utc).replace(tzinfo=None),
+                    ),
+                )
+                row_id = cursor.lastrowid
+            conn.commit()
+            return int(row_id or 0)
+        finally:
+            conn.close()
+
+    def llm_usage_summary(self, user_id: str, since: Optional[str] = None) -> Dict[str, Any]:
+        """Aggregate a user's platform LLM usage, optionally since a timestamp."""
+        conn = self._connect()
+        try:
+            with conn.cursor() as cursor:
+                sql = (
+                    "SELECT COUNT(*) AS calls, "
+                    "COALESCE(SUM(input_tokens),0) AS input_tokens, "
+                    "COALESCE(SUM(output_tokens),0) AS output_tokens, "
+                    "COALESCE(SUM(total_tokens),0) AS total_tokens, "
+                    "COALESCE(SUM(amount_usd),0) AS amount_usd "
+                    "FROM llm_usage WHERE user_id=%s"
+                )
+                params: List[Any] = [user_id]
+                if since:
+                    sql += " AND created_at >= %s"
+                    params.append(self._iso_to_mysql_datetime(since))
+                cursor.execute(sql, tuple(params))
+                row = cursor.fetchone() or {}
+            return {
+                "calls": int(row.get("calls") or 0),
+                "input_tokens": int(row.get("input_tokens") or 0),
+                "output_tokens": int(row.get("output_tokens") or 0),
+                "total_tokens": int(row.get("total_tokens") or 0),
+                "amount_usd": float(row.get("amount_usd") or 0),
+            }
         finally:
             conn.close()
 
@@ -314,6 +494,149 @@ class MySQLStorage:
         finally:
             conn.close()
 
+    # -- sandbox workspaces ------------------------------------------------ #
+    _WORKSPACE_COLUMNS = (
+        "workspace_id, user_id, name, status, job_id, worker_id, file_count, "
+        "command, timeout, cancel_requested, result_json, error_text, "
+        "created_at, updated_at"
+    )
+
+    def _workspace_row(self, row: Dict[str, Any]) -> Dict[str, Any]:
+        out = dict(row)
+        out["created_at"] = self._mysql_datetime_to_iso(row["created_at"])
+        out["updated_at"] = self._mysql_datetime_to_iso(row["updated_at"])
+        out["cancel_requested"] = bool(row.get("cancel_requested"))
+        out["file_count"] = int(row.get("file_count") or 0)
+        out["timeout"] = float(row.get("timeout") or 0)
+        return out
+
+    def save_workspace(self, workspace: Dict[str, Any]) -> None:
+        """Insert or update one workspace row (upsert on workspace_id)."""
+        conn = self._connect()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    """
+                    INSERT INTO sandbox_workspaces (
+                      workspace_id, user_id, name, status, job_id, worker_id,
+                      file_count, command, timeout, cancel_requested, result_json,
+                      error_text, created_at, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON DUPLICATE KEY UPDATE
+                      name = VALUES(name), status = VALUES(status),
+                      job_id = VALUES(job_id), worker_id = VALUES(worker_id),
+                      file_count = VALUES(file_count), command = VALUES(command),
+                      timeout = VALUES(timeout),
+                      cancel_requested = VALUES(cancel_requested),
+                      result_json = VALUES(result_json),
+                      error_text = VALUES(error_text),
+                      updated_at = VALUES(updated_at)
+                    """,
+                    (
+                        workspace["workspace_id"],
+                        workspace["user_id"],
+                        workspace.get("name") or "",
+                        workspace.get("status") or "created",
+                        workspace.get("job_id") or "",
+                        workspace.get("worker_id"),
+                        int(workspace.get("file_count") or 0),
+                        workspace.get("command") or "",
+                        float(workspace.get("timeout") or 300),
+                        bool(workspace.get("cancel_requested")),
+                        self._dump_json(workspace.get("result")),
+                        workspace.get("error"),
+                        self._iso_to_mysql_datetime(workspace["created_at"]),
+                        self._iso_to_mysql_datetime(workspace["updated_at"]),
+                    ),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def get_workspace(self, workspace_id: str) -> Optional[Dict[str, Any]]:
+        conn = self._connect()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    f"SELECT {self._WORKSPACE_COLUMNS} FROM sandbox_workspaces "
+                    "WHERE workspace_id = %s LIMIT 1",
+                    (workspace_id,),
+                )
+                row = cursor.fetchone()
+                return self._workspace_row(row) if row else None
+        finally:
+            conn.close()
+
+    def list_workspaces(self, user_id: str, limit: int = 50) -> List[Dict[str, Any]]:
+        conn = self._connect()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    f"SELECT {self._WORKSPACE_COLUMNS} FROM sandbox_workspaces "
+                    "WHERE user_id = %s ORDER BY updated_at DESC LIMIT %s",
+                    (user_id, int(limit)),
+                )
+                return [self._workspace_row(row) for row in cursor.fetchall()]
+        finally:
+            conn.close()
+
+    def list_workspaces_by_status(self, statuses: List[str]) -> List[Dict[str, Any]]:
+        if not statuses:
+            return []
+        placeholders = ",".join(["%s"] * len(statuses))
+        conn = self._connect()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    f"SELECT {self._WORKSPACE_COLUMNS} FROM sandbox_workspaces "
+                    f"WHERE status IN ({placeholders}) ORDER BY updated_at ASC LIMIT 500",
+                    tuple(statuses),
+                )
+                return [self._workspace_row(row) for row in cursor.fetchall()]
+        finally:
+            conn.close()
+
+    def count_user_workspaces(self, user_id: str,
+                              statuses: Optional[List[str]] = None) -> int:
+        """How many workspace rows this user owns (optionally by status).
+
+        Used by the API's per-user quota: without it one logged-in account can
+        fill the shared staging disk (8 MB per upload) and the worker queue.
+        """
+        conn = self._connect()
+        try:
+            with conn.cursor() as cursor:
+                if statuses:
+                    placeholders = ",".join(["%s"] * len(statuses))
+                    cursor.execute(
+                        f"SELECT COUNT(*) FROM sandbox_workspaces "
+                        f"WHERE user_id = %s AND status IN ({placeholders})",
+                        (user_id, *statuses),
+                    )
+                else:
+                    cursor.execute(
+                        "SELECT COUNT(*) FROM sandbox_workspaces WHERE user_id = %s",
+                        (user_id,),
+                    )
+                row = cursor.fetchone()
+                return int(row["COUNT(*)"] if isinstance(row, dict) else row[0])
+        finally:
+            conn.close()
+
+    def delete_workspace(self, workspace_id: str) -> bool:
+        conn = self._connect()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    "DELETE FROM sandbox_workspaces WHERE workspace_id = %s",
+                    (workspace_id,),
+                )
+                deleted = cursor.rowcount > 0
+            conn.commit()
+            return bool(deleted)
+        finally:
+            conn.close()
+
     def get_or_create_user(
         self,
         user_id: str,
@@ -374,6 +697,366 @@ class MySQLStorage:
                 }
         finally:
             conn.close()
+
+    # ------------------------------------------------------------------ #
+    # Multiple bound GitHub accounts per product user
+    # ------------------------------------------------------------------ #
+    def upsert_github_account(
+        self,
+        user_id: str,
+        github_id: int,
+        username: str,
+        display_name: str,
+        avatar_url: str,
+        encrypted_token: Optional[str],
+        scopes: str,
+        now_iso: str,
+        credential_type: str = "oauth_app",
+        credential_level: str = "broad",
+    ) -> dict:
+        """Bind (or refresh) a GitHub account to a product user.
+
+        One GitHub identity can only belong to one product user, so a
+        ``github_id`` already bound elsewhere is rejected by the DB's unique
+        key. The first bound account becomes primary automatically.
+        """
+        conn = self._connect()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    "SELECT account_id, is_primary FROM github_accounts "
+                    "WHERE user_id=%s AND github_id=%s",
+                    (user_id, github_id),
+                )
+                row = cursor.fetchone()
+                if row is not None:
+                    cursor.execute(
+                        "UPDATE github_accounts SET username=%s, display_name=%s, avatar_url=%s, "
+                        "token_encrypted=%s, scopes=%s, credential_type=%s, credential_level=%s "
+                        "WHERE account_id=%s",
+                        (username, display_name, avatar_url, encrypted_token, scopes[:512],
+                         credential_type, credential_level, row["account_id"]),
+                    )
+                    account_id = str(row["account_id"])
+                    is_primary = bool(row["is_primary"])
+                else:
+                    cursor.execute(
+                        "SELECT COUNT(*) AS n FROM github_accounts WHERE user_id=%s", (user_id,)
+                    )
+                    total = int(cursor.fetchone()["n"] or 0)
+                    account_id = str(__import__("uuid").uuid4())
+                    is_primary = total == 0
+                    cursor.execute(
+                        """
+                        INSERT INTO github_accounts
+                          (account_id, user_id, github_id, username, display_name, avatar_url,
+                           token_encrypted, scopes, credential_type, credential_level,
+                           is_primary, created_at)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (account_id, user_id, github_id, username, display_name, avatar_url,
+                         encrypted_token, scopes[:512], credential_type, credential_level,
+                         1 if is_primary else 0, self._iso_to_mysql_datetime(now_iso)),
+                    )
+                # 没有 active 账号时，把刚绑定/主账号设为 active。
+                cursor.execute(
+                    "SELECT active_github_account_id FROM users WHERE user_id=%s", (user_id,)
+                )
+                active_row = cursor.fetchone()
+                active = active_row.get("active_github_account_id") if active_row else None
+                if not active:
+                    chosen = account_id if is_primary else None
+                    if chosen is None:
+                        cursor.execute(
+                            "SELECT account_id FROM github_accounts WHERE user_id=%s "
+                            "ORDER BY is_primary DESC, created_at ASC LIMIT 1",
+                            (user_id,),
+                        )
+                        first = cursor.fetchone()
+                        chosen = str(first["account_id"]) if first else None
+                    if chosen:
+                        cursor.execute(
+                            "UPDATE users SET active_github_account_id=%s WHERE user_id=%s",
+                            (chosen, user_id),
+                        )
+            conn.commit()
+            return {
+                "account_id": account_id,
+                "user_id": user_id,
+                "github_id": github_id,
+                "username": username,
+                "display_name": display_name,
+                "avatar_url": avatar_url,
+                "scopes": scopes,
+                "credential_type": credential_type,
+                "credential_level": credential_level,
+                "is_primary": is_primary,
+            }
+        finally:
+            conn.close()
+
+    def set_account_refresh_state(
+        self, account_id: str, refresh_token_encrypted: Optional[str], expires_at: Optional[str]
+    ) -> None:
+        """Persist a GitHub App refresh token and access-token expiry for an account."""
+        conn = self._connect()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    "UPDATE github_accounts SET token_encrypted=token_encrypted, "
+                    "refresh_token_encrypted=%s, token_expires_at=%s WHERE account_id=%s",
+                    (refresh_token_encrypted,
+                     self._iso_to_mysql_datetime(expires_at) if expires_at else None,
+                     account_id),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def update_account_token(
+        self, account_id: str, token_encrypted: Optional[str], expires_at: Optional[str],
+        refresh_token_encrypted: Optional[str] = None,
+    ) -> None:
+        """Replace an account's access token after a refresh."""
+        conn = self._connect()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    "UPDATE github_accounts SET token_encrypted=%s, token_expires_at=%s, "
+                    "refresh_token_encrypted=COALESCE(%s, refresh_token_encrypted) WHERE account_id=%s",
+                    (token_encrypted,
+                     self._iso_to_mysql_datetime(expires_at) if expires_at else None,
+                     refresh_token_encrypted, account_id),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def list_github_accounts(self, user_id: str) -> List[dict]:
+        """All GitHub accounts bound to a user, primary first."""
+        conn = self._connect()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    "SELECT account_id, user_id, github_id, username, display_name, avatar_url, "
+                    "scopes, credential_type, credential_level, is_primary, created_at, "
+                    "last_used_at, token_expires_at FROM github_accounts "
+                    "WHERE user_id=%s ORDER BY is_primary DESC, created_at ASC",
+                    (user_id,),
+                )
+                rows = cursor.fetchall() or []
+                return [{
+                    "account_id": str(r["account_id"]),
+                    "user_id": str(r["user_id"]),
+                    "github_id": int(r["github_id"]),
+                    "username": str(r["username"]),
+                    "display_name": str(r["display_name"]),
+                    "avatar_url": str(r["avatar_url"]),
+                    "scopes": [s for s in str(r["scopes"] or "").split(",") if s],
+                    "credential_type": str(r.get("credential_type") or "oauth_app"),
+                    "credential_level": str(r.get("credential_level") or "broad"),
+                    "is_primary": bool(r["is_primary"]),
+                    "created_at": self._mysql_datetime_to_iso(r["created_at"]),
+                    "token_expires_at": (
+                        self._mysql_datetime_to_iso(r["token_expires_at"])
+                        if r.get("token_expires_at") else None
+                    ),
+                } for r in rows]
+        finally:
+            conn.close()
+
+    def get_active_github_account(self, user_id: str) -> Optional[dict]:
+        """The account to act as: users.active_github_account_id, else primary."""
+        conn = self._connect()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    "SELECT active_github_account_id FROM users WHERE user_id=%s", (user_id,)
+                )
+                row = cursor.fetchone()
+                active_id = row.get("active_github_account_id") if row else None
+                if active_id:
+                    cursor.execute(
+                        "SELECT account_id, user_id, github_id, username, display_name, avatar_url, "
+                        "token_encrypted, scopes, credential_type, credential_level, is_primary, "
+                        "refresh_token_encrypted, token_expires_at "
+                        "FROM github_accounts WHERE account_id=%s",
+                        (active_id,),
+                    )
+                    acc = cursor.fetchone()
+                    if acc is not None:
+                        return {
+                            "account_id": str(acc["account_id"]),
+                            "user_id": str(acc["user_id"]),
+                            "github_id": int(acc["github_id"]),
+                            "username": str(acc["username"]),
+                            "scopes": [s for s in str(acc["scopes"] or "").split(",") if s],
+                            "token_encrypted": acc.get("token_encrypted"),
+                            "credential_type": str(acc.get("credential_type") or "oauth_app"),
+                            "credential_level": str(acc.get("credential_level") or "broad"),
+                            "refresh_token_encrypted": acc.get("refresh_token_encrypted"),
+                            "token_expires_at": (
+                                self._mysql_datetime_to_iso(acc["token_expires_at"])
+                                if acc.get("token_expires_at") else None
+                            ),
+                            "is_primary": bool(acc["is_primary"]),
+                        }
+                # fallback: primary account
+                cursor.execute(
+                    "SELECT account_id, user_id, github_id, username, scopes, token_encrypted, "
+                    "credential_type, credential_level, is_primary, "
+                    "refresh_token_encrypted, token_expires_at "
+                    "FROM github_accounts WHERE user_id=%s ORDER BY is_primary DESC, created_at ASC LIMIT 1",
+                    (user_id,),
+                )
+                acc = cursor.fetchone()
+                if acc is None:
+                    return None
+                return {
+                    "account_id": str(acc["account_id"]),
+                    "user_id": str(acc["user_id"]),
+                    "github_id": int(acc["github_id"]),
+                    "username": str(acc["username"]),
+                    "scopes": [s for s in str(acc["scopes"] or "").split(",") if s],
+                    "token_encrypted": acc.get("token_encrypted"),
+                    "credential_type": str(acc.get("credential_type") or "oauth_app"),
+                    "credential_level": str(acc.get("credential_level") or "broad"),
+                    "refresh_token_encrypted": acc.get("refresh_token_encrypted"),
+                    "token_expires_at": (
+                        self._mysql_datetime_to_iso(acc["token_expires_at"])
+                        if acc.get("token_expires_at") else None
+                    ),
+                    "is_primary": bool(acc["is_primary"]),
+                }
+        finally:
+            conn.close()
+
+    def get_github_account_for_user(self, user_id: str, account_id: str) -> Optional[dict]:
+        """Fetch one bound account WITH its encrypted token (for revocation)."""
+        conn = self._connect()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    "SELECT account_id, user_id, github_id, username, token_encrypted, "
+                    "credential_type, scopes FROM github_accounts "
+                    "WHERE user_id=%s AND account_id=%s",
+                    (user_id, account_id),
+                )
+                row = cursor.fetchone()
+                if row is None:
+                    return None
+                return {
+                    "account_id": str(row["account_id"]),
+                    "user_id": str(row["user_id"]),
+                    "github_id": int(row["github_id"]),
+                    "username": str(row["username"]),
+                    "token_encrypted": row.get("token_encrypted"),
+                    "credential_type": str(row.get("credential_type") or "oauth_app"),
+                    "scopes": [s for s in str(row.get("scopes") or "").split(",") if s],
+                }
+        finally:
+            conn.close()
+
+    def list_github_accounts_with_tokens(self, user_id: str) -> List[dict]:
+        """All bound accounts WITH encrypted tokens (logout-time revocation)."""
+        conn = self._connect()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    "SELECT account_id, user_id, github_id, username, token_encrypted, "
+                    "credential_type, scopes FROM github_accounts WHERE user_id=%s",
+                    (user_id,),
+                )
+                rows = cursor.fetchall() or []
+                return [{
+                    "account_id": str(r["account_id"]),
+                    "user_id": str(r["user_id"]),
+                    "github_id": int(r["github_id"]),
+                    "username": str(r["username"]),
+                    "token_encrypted": r.get("token_encrypted"),
+                    "credential_type": str(r.get("credential_type") or "oauth_app"),
+                    "scopes": [s for s in str(r.get("scopes") or "").split(",") if s],
+                } for r in rows]
+        finally:
+            conn.close()
+
+    def set_active_github_account(self, user_id: str, account_id: str) -> bool:
+        """Switch which bound account the product acts as. Returns success."""
+        conn = self._connect()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    "SELECT 1 FROM github_accounts WHERE user_id=%s AND account_id=%s",
+                    (user_id, account_id),
+                )
+                if cursor.fetchone() is None:
+                    return False
+                cursor.execute(
+                    "UPDATE users SET active_github_account_id=%s WHERE user_id=%s",
+                    (account_id, user_id),
+                )
+            conn.commit()
+            return True
+        finally:
+            conn.close()
+
+    def unbind_github_account(self, user_id: str, account_id: str) -> bool:
+        """Remove a bound account (e.g. user revokes access)."""
+        conn = self._connect()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    "DELETE FROM github_accounts WHERE user_id=%s AND account_id=%s",
+                    (user_id, account_id),
+                )
+                removed = cursor.rowcount > 0
+                cursor.execute(
+                    "SELECT active_github_account_id FROM users WHERE user_id=%s", (user_id,)
+                )
+                row = cursor.fetchone()
+                if removed and row and row.get("active_github_account_id") == account_id:
+                    cursor.execute(
+                        "UPDATE users SET active_github_account_id=NULL WHERE user_id=%s", (user_id,)
+                    )
+            conn.commit()
+            return removed
+        finally:
+            conn.close()
+
+    def save_user_github_token(
+        self, user_id: str, encrypted_token: Optional[str], scopes: str = ""
+    ) -> None:
+        """Persist the (already encrypted) GitHub token and granted scopes."""
+        conn = self._connect()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    "UPDATE users SET github_token_encrypted=%s, github_scopes=%s WHERE user_id=%s",
+                    (encrypted_token, scopes[:512], user_id),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def get_user_github_token(self, user_id: str) -> Optional[str]:
+        """Return the stored encrypted token blob (still encrypted) for a user."""
+        conn = self._connect()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    "SELECT github_token_encrypted, github_scopes FROM users WHERE user_id=%s",
+                    (user_id,),
+                )
+                row = cursor.fetchone()
+                if row is None:
+                    return None
+                return row.get("github_token_encrypted")
+        finally:
+            conn.close()
+
+    def clear_user_github_token(self, user_id: str) -> None:
+        """Drop the stored token (e.g. when the user revokes or re-authorizes)."""
+        self.save_user_github_token(user_id, None, "")
 
     def get_user_by_id(self, user_id: str) -> Optional[dict]:
         """Get user by user_id."""

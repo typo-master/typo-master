@@ -85,6 +85,51 @@ _ALLOWED_MODULES = frozenset({"pytest", "unittest", "pipenv"})
 STATUSES = ("created", "queued", "running", "done", "failed", "cancelled")
 
 
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, "").strip() or default)
+    except ValueError:
+        return default
+
+
+# Per-user quotas. The endpoint is open to *any* logged-in user, and there is
+# no global rate limiter in front of it: without these, one account can fill the
+# shared staging disk (8 MB upload -> 32 MB unpacked each) and block every
+# worker with long-running jobs. Defaults are generous for a real user and still
+# bound a single account; every value can be raised per deployment.
+MAX_WORKSPACES_PER_USER = _env_int("TYPOMASTER_MAX_WORKSPACES_PER_USER", 20)
+MAX_RUNS_PER_DAY_PER_USER = _env_int("TYPOMASTER_MAX_RUNS_PER_DAY_PER_USER", 200)
+MAX_ACTIVE_RUNS_PER_USER = _env_int("TYPOMASTER_MAX_ACTIVE_RUNS_PER_USER", 2)
+
+
+class _RunWindow:
+    """Per-user sliding one-day window for run submissions (in-process).
+
+    Counts *submissions*, not successes, so a user who immediately cancels still
+    spends budget — that is the point of the limit. A restarted process forgets
+    the window; the per-user workspace cap and the worker queue remain the
+    cross-restart bound.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._events: Dict[str, List[float]] = {}
+
+    def check_and_use(self, user_id: str, limit: int) -> None:
+        now = time.time()
+        with self._lock:
+            stale = [u for u, ev in self._events.items()
+                     if not ev or now - ev[-1] > 86400]
+            for user in stale:
+                self._events.pop(user, None)
+            events = [t for t in self._events.get(user_id, []) if now - t <= 86400]
+            if limit and len(events) >= limit:
+                raise WorkspaceError(
+                    f"daily run limit reached ({limit} per 24h); try again later")
+            events.append(now)
+            self._events[user_id] = events
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -371,10 +416,26 @@ class WorkspaceStore:
         rows = self.storage.list_workspaces(user_id, limit=limit)
         return [self._row_to_workspace(row) for row in rows]
 
-    def staging_dir(self, workspace_id: str) -> str:
-        # Layout: <root>/<user-id>/<workspace-id>. Both ids are server-minted
-        # UUIDs, never user input, so the path cannot be steered.
+    def staging_dir(self, workspace_id: str, user_id: str = "") -> str:
+        """<root>/<workspace-id>. The workspace id is a server-minted UUID.
+
+        The id is unguessable, but a per-user *subdirectory* was the comment's
+        promise and is not needed for isolation: nothing lists the root, and
+        rows are filtered by user_id. What did matter is that a path handed in
+        from outside (delete) must be re-derived from the stored row and checked
+        to be inside the staging root, which ``_staging_for`` does.
+        """
         return os.path.join(self.staging_root, "e2e", workspace_id)
+
+    def _staging_for(self, workspace: Workspace) -> str:
+        """Re-derive the staging path and refuse anything outside the root."""
+        candidate = self.staging_dir(workspace.workspace_id)
+        real_candidate = os.path.realpath(candidate)
+        real_root = os.path.realpath(self.staging_root)
+        if real_candidate != real_root and not real_candidate.startswith(
+                real_root.rstrip("/") + "/"):
+            raise WorkspaceError("workspace staging path escaped the root")
+        return candidate
 
     def create(self, *, user_id: str, name: str, payload: bytes,
                filename: str) -> Workspace:
@@ -384,12 +445,22 @@ class WorkspaceStore:
             raise WorkspaceError(
                 f"upload is larger than {MAX_UPLOAD_BYTES // (1024 * 1024)} MB"
             )
+        # Per-user cap: every row keeps a staging tree on the shared data dir and
+        # can be re-run; without a cap one account can fill the disk. A storage
+        # object without the counter (older deployments, test doubles) skips the
+        # *count* but keeps every byte cap above.
+        counter = getattr(self.storage, "count_user_workspaces", None)
+        owned = counter(user_id) if callable(counter) else 0
+        if MAX_WORKSPACES_PER_USER and owned >= MAX_WORKSPACES_PER_USER:
+            raise WorkspaceError(
+                f"workspace limit reached ({MAX_WORKSPACES_PER_USER} per user); "
+                "delete an old workspace first")
         workspace = Workspace(
             workspace_id=str(uuid.uuid4()),
             user_id=user_id,
             name=(name or filename or "workspace")[:128],
         )
-        staging = self.staging_dir(workspace.workspace_id)
+        staging = self._staging_for(workspace)
         try:
             file_count = extract_archive(payload, filename, staging)
         except WorkspaceError:
@@ -415,6 +486,17 @@ class WorkspaceStore:
             raise WorkspaceError("workspace not found")
         if workspace.status in {"queued", "running"}:
             raise WorkspaceError("a run is already in progress for this workspace")
+        # Per-user run budget (24h window). Enforced here, before any work, so a
+        # burst of scripted submissions is refused rather than queued.
+        # Per-user concurrency: a user may only have a small number of jobs
+        # queued/leased at the same time (workers are a shared, finite pool).
+        active = getattr(self.queue, "tenant_active_count", None)
+        if callable(active) and MAX_ACTIVE_RUNS_PER_USER:
+            if active(str(user_id)) >= MAX_ACTIVE_RUNS_PER_USER:
+                raise WorkspaceError(
+                    f"too many runs in flight ({MAX_ACTIVE_RUNS_PER_USER}); "
+                    "wait for one to finish")
+        get_run_window().check_and_use(user_id, MAX_RUNS_PER_DAY_PER_USER)
         argv = parse_command(command)
         patterns = normalise_artifacts(artifacts)
         effective_timeout = float(timeout or workspace.timeout or DEFAULT_RUN_TIMEOUT)
@@ -423,7 +505,7 @@ class WorkspaceStore:
         # Re-stage the workspace's files for this run. The worker clears its
         # own job directory before writing inputs, so this re-upload is also
         # how a second run sees a clean tree.
-        staging = self.staging_dir(workspace_id)
+        staging = self._staging_for(workspace)
         files: Dict[str, str] = {}
         if os.path.isdir(staging):
             files = self._encode_files(staging)
@@ -518,7 +600,7 @@ class WorkspaceStore:
                 self.queue.discard(workspace.job_id)
             except Exception:  # noqa: BLE001 - best effort
                 pass
-        shutil.rmtree(self.staging_dir(workspace_id), ignore_errors=True)
+        shutil.rmtree(self._staging_for(workspace), ignore_errors=True)
         self.storage.delete_workspace(workspace_id)
 
     # -- reconciliation ---------------------------------------------------- #
@@ -634,6 +716,17 @@ def public_workspace(workspace: Workspace) -> Dict[str, Any]:
         "error": workspace.error,
         "result": workspace.result,
     }
+
+
+# One in-process window shared by all requests.
+_RUN_WINDOW: Optional["_RunWindow"] = None
+
+
+def get_run_window() -> "_RunWindow":
+    global _RUN_WINDOW
+    if _RUN_WINDOW is None:
+        _RUN_WINDOW = _RunWindow()
+    return _RUN_WINDOW
 
 
 # --------------------------------------------------------------------------- #

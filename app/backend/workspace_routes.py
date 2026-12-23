@@ -20,6 +20,9 @@ can do.
 """
 from __future__ import annotations
 
+import threading
+import time
+
 import asyncio
 import os
 from typing import Any, Dict, List, Optional
@@ -37,6 +40,53 @@ from app.backend.workspaces import (
 )
 
 router = APIRouter(prefix="/api/v1/workspaces", tags=["workspaces"])
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, "").strip() or default)
+    except ValueError:
+        return default
+
+
+# A simple per-user, per-bucket sliding window in front of the routes that do
+# real work (upload unpack, run submission). The service has no global limiter,
+# and the sandbox surface is open to every logged-in user: without this, a
+# scripted client can hammer the 8 MB upload path or the queue as fast as the
+# process accepts requests, ahead of the per-user quotas inside the store.
+_RATE_LIMITS = {
+    "create": _env_int("TYPOMASTER_WORKSPACE_CREATE_PER_HOUR", 30),
+    "run": _env_int("TYPOMASTER_WORKSPACE_RUN_PER_HOUR", 60),
+    "general": _env_int("TYPOMASTER_WORKSPACE_REQ_PER_MINUTE", 60),
+}
+_RATE_WINDOW_SECONDS = {
+    "create": 3600.0, "run": 3600.0, "general": 60.0,
+}
+_RATE_LOCK = threading.Lock()
+_RATE_BUCKETS: Dict[tuple, List[float]] = {}
+
+
+def _rate_limit(user_id: str, bucket: str) -> None:
+    """Refuse with 429 when this user exceeded ``bucket``'s window."""
+    limit = _RATE_LIMITS.get(bucket, 0)
+    if limit <= 0:
+        return
+    window = _RATE_WINDOW_SECONDS[bucket]
+    now = time.monotonic()
+    key = (bucket, str(user_id))
+    with _RATE_LOCK:
+        if len(_RATE_BUCKETS) > 4096:
+            for stale in list(_RATE_BUCKETS):
+                if not _RATE_BUCKETS[stale]:
+                    _RATE_BUCKETS.pop(stale, None)
+        events = [t for t in _RATE_BUCKETS.get(key, []) if now - t <= window]
+        if len(events) >= limit:
+            raise HTTPException(
+                status_code=429,
+                detail=f"too many requests ({limit} per "
+                       f"{int(window // 60) or 1} min); slow down")
+        events.append(now)
+        _RATE_BUCKETS[key] = events
 
 
 def _store():
@@ -73,6 +123,7 @@ async def create_workspace(
     validated member by member, and staged. Nothing is executed yet — a run is
     a separate, explicit call.
     """
+    _rate_limit(current_user["user_id"], "create")
     store = _store()
     payload = await file.read()
     if len(payload) > MAX_UPLOAD_BYTES:
@@ -98,6 +149,7 @@ async def list_workspaces(
     limit: int = 50,
     current_user: Dict[str, Any] = Depends(require_login),
 ) -> Dict[str, Any]:
+    _rate_limit(current_user["user_id"], "general")
     store = _store()
     rows = await asyncio.to_thread(
         store.list_for_user, current_user["user_id"], min(max(1, limit), 100)
@@ -132,6 +184,7 @@ async def run_workspace(
     current_user: Dict[str, Any] = Depends(require_login),
 ) -> Dict[str, Any]:
     """Submit the command as a signed job and hand it to the worker queue."""
+    _rate_limit(current_user["user_id"], "run")
     store = _store()
     try:
         workspace = await asyncio.to_thread(
