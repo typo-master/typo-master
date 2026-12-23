@@ -58,13 +58,30 @@ nsenter / `/dev/net/tun` 任一缺失，worker **拒绝联网作业**，而不�
    `BindPaths=/dev/net/tun` + `DeviceAllow=/dev/net/tun` 只放行这一个节点
    （systemd 249 实测有效）；`network_isolation_tools()` 预检缺 tun 时直接报
    "加 DeviceAllow" 的明确原因。
-3. **控制面（Ubuntu 24.04）建不了 unprivileged user namespace。**
-   `apparmor_restrict_unprivileged_usernames=1`，`unshare -r` 被拒；bwrap 因为有
-   `/etc/apparmor.d/bwrap` profile 才能进。slirp4netns 走 `unshare`，于是控制面的
-   **克隆**路径无法隔离。取舍：克隆只在"宿主支持时"请求隔离，否则**一次告警**
-   （写明原因与残余暴露）后走宿主网络。理由：克隆里跑的是 `git` 本身（hooks /
-   fsmonitor / sshCommand / askPass / credential helper 已在命令行禁用），不是
-   任意项目代码；后者在 worker 上执行，而 worker 上是 fail-closed 隔离。
+3. **控制面（Ubuntu 24.04）建不了 unprivileged user namespace —— 已修复
+   2026-12-23。** 根因不是 slirp4netns 缺失，而是 `unshare -r` 被
+   `apparmor_restrict_unprivileged_userns=1` 转入 `unprivileged_userns` profile
+   并拒绝 CAP_SYS_ADMIN（`unshare: write failed /proc/self/uid_map: Operation
+   not permitted`）。bwrap 有 profile，但启动器先跑 `unshare`。修复：给
+   `/usr/bin/unshare` 装同形态 unconfined profile（`deploy/apparmor/unshare`，
+   install-runner.sh 自动加载两个 profile）。控制面实测：隔离作业 uid 65534、
+   `127.0.0.1:50120/3306/6379` 全 BLOCKED、`https://…` 200。
+   （此前"控制面克隆走宿主网络"的取舍不再需要；clone 仍受 GitHub 链路影响。）
+
+## 启动器并发/竞态（2026-12-23 修复）
+
+同一套启动器上还修掉三处实测竞态：
+
+1. **slirp 跑在子进程真正进入 netns 之前**：此时 `/proc/<pid>/ns/net` 仍是宿主
+   netns，启动器的 userns 没有 CAP_SYS_ADMIN，`setns(CLONE_NEWNET)` 偶发 EPERM
+   （3/15、2/40）。修复：子进程写完 "entered" 之后再启动 slirp。
+2. **`--seccomp` 用继承的低编号 fd**：被 `close_fds` / fd 9 / 并发复用覆盖，
+   bwrap 偶发 `Can't read seccomp data: Bad file descriptor`（并发约 4%）。修复：
+   内层按路径打开 .bpf 并固定到 fd 9（resolv.conf 移到 fd 8）。
+3. **`seccomp_filter_path` 用 `lru_cache`**：并发 miss 会各编各的（8 线程 8 个
+   .bpf）。改为显式锁编译一次。
+
+修复后：顺序 40/40、并发 80/80、非隔离 48/48 全成功；LA worker 并发 24/24。
 
 ## 能力与路由
 
@@ -75,8 +92,8 @@ nsenter / `/dev/net/tun` 任一缺失，worker **拒绝联网作业**，而不�
 
 ## 遗留与边界
 
-- **控制面克隆仍是宿主网络**（见 bug 3），这是平台限制而非选择。要消掉它，需要
-  在 Ubuntu 24.04 上给 slirp4netns 也配 AppArmor profile，或把克隆整体挪到 worker。
+- ~~控制面克隆仍是宿主网络~~（bug 3 已修复）：控制面装 `unshare` profile 后，
+  `network_isolation_tools()` 返回 True，克隆请求隔离并在实测中断言回环不可达。
 - `net-isolated` 只隔离 **IP 层**可达性；`10.0.2.2` 是 slirp 网关，被
   `--disable-host-loopback` 显式拒绝（实测不可达）。仍需注意 `network=True` 的
   作业可以访问公网并外传它能读到的内容（`secret_env` 脱敏是唯一防线）。
