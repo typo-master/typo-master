@@ -519,7 +519,10 @@ class WorkspaceStore:
                 # ``reset_work_dir`` is honoured by the runner: a re-run starts
                 # from an empty tree so stale artefacts cannot leak between runs.
                 policy={"network": False, "timeout": effective_timeout,
-                        "reset_work_dir": True},
+                        "reset_work_dir": True,
+                        # A workspace re-ships its files every run; keeping the
+                        # worker's copy only grows the shared disk.
+                        "cleanup_work_dir": True},
                 # No credentials travel with a user job. HOME points at the job's
                 # own tree so any CLI state a tool writes stays inside it.
                 env={"HOME": ".", "GIT_TERMINAL_PROMPT": "0"},

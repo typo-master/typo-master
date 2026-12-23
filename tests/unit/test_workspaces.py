@@ -359,3 +359,17 @@ def test_public_workspace_scrubs_host_paths():
     for host_prefix in ("/srv/agent-sandbox", "/var/lib/typomaster", "/opt/typomaster"):
         assert host_prefix not in rendered
     assert "<path>" in public["error"]
+
+
+@pytest.mark.unit
+def test_workspace_job_cleans_up_its_worker_dir(tmp_path):
+    """Open-to-all means the worker disk must not accumulate one dir per run."""
+    storage = _QuotaStorage()
+    queue = _QuotaQueue()
+    store = ws.WorkspaceStore(storage, str(tmp_path), queue, None)
+    created = store.create(user_id="alice", name="p",
+                           payload=_zip([("main.py", "print(1)")]), filename="p.zip")
+    store.submit_run(created.workspace_id, user_id="alice",
+                     command="python3 main.py", timeout=10, artifacts=None)
+    assert queue.jobs, "no job was enqueued"
+    assert queue.jobs[-1]["policy"].get("cleanup_work_dir") is True
