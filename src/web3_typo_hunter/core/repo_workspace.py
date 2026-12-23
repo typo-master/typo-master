@@ -478,24 +478,28 @@ class RepoWorkspaceManager:
             r.create_remote("origin", fork_clone_url)
         except Exception:
             pass  # 已存在
-        # 拉取上游最新代码到 fork
+        # Fetch/checkout/merge execute the repository's post-checkout hook and
+        # fsmonitor, so they run inside the sandbox (hooks disabled there).
         try:
-            r.git.fetch("upstream")
-            r.git.checkout("main")
-            r.git.merge("upstream/main")
+            self._run_git_in_repo(["fetch", "upstream"], local_path, network=True)
+            self._run_git_in_repo(["checkout", "main"], local_path)
+            self._run_git_in_repo(["merge", "upstream/main"], local_path)
         except Exception as e:
             logger.warning(f"同步上游到 fork 时出错（可继续）: {e}")
 
     def _create_branch(self, local_path: str, branch_name: str) -> str:
-        repo = Repo(local_path)
+        """Create/checkout the work branch **inside the sandbox**.
+
+        ``git checkout`` runs the repository's ``post-checkout`` hook, its
+        fsmonitor and smudge/clean filters — all attacker-authored in a cloned
+        tree. Done directly here it was host-side code execution as the backend
+        user; every step below goes through the sandbox with hooks disabled.
+        """
         for ref in ("main", "master"):
             try:
-                repo.git.checkout(ref)
+                self._run_git_in_repo(["checkout", ref], local_path)
                 break
-            except GitCommandError:
+            except Exception:
                 continue
-        try:
-            repo.create_head(branch_name, force=True).checkout()
-        except Exception:
-            repo.git.checkout("-b", branch_name)
+        self._run_git_in_repo(["checkout", "-B", branch_name], local_path)
         return branch_name
