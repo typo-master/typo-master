@@ -38,6 +38,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import posixpath
 import shutil
 import tarfile
@@ -701,6 +702,48 @@ def _bounded_artifacts(raw: Any) -> Dict[str, Any]:
     return out
 
 
+_HOST_PATH_PATTERNS = (
+    # Worker-side job dirs and the control plane's own data dir, as they appear
+    # in stdout/stderr ("Permission denied: '/srv/agent-sandbox/...'") or a
+    # staging error. The browser must not learn the deployment layout.
+    re.compile(r"/srv/agent-sandbox(?:/\S*)?"),
+    re.compile(r"/var/lib/typomaster(?:/\S*)?"),
+    re.compile(r"/opt/typomaster(?:/\S*)?"),
+)
+
+
+def _scrub_result(result: Any) -> Any:
+    """Scrub host paths from a stored result before it reaches the browser."""
+    if not isinstance(result, dict):
+        return result
+    out = dict(result)
+    for key in ("stdout", "stderr", "error"):
+        if isinstance(out.get(key), str):
+            out[key] = scrub_host_paths(out[key])
+    artifacts = out.get("artifacts")
+    if isinstance(artifacts, dict):
+        scrubbed: Dict[str, Any] = {}
+        for key, value in artifacts.items():
+            path = scrub_host_paths(str(key))
+            if isinstance(value, dict):
+                value = dict(value)
+                for field in ("text", "error"):
+                    if isinstance(value.get(field), str):
+                        value[field] = scrub_host_paths(value[field])
+            scrubbed[path] = value
+        out["artifacts"] = scrubbed
+    return out
+
+
+def scrub_host_paths(text: str) -> str:
+    """Replace host deployment paths in text shown to the user."""
+    if not text:
+        return text
+    for pattern in _HOST_PATH_PATTERNS:
+        text = pattern.sub("<path>", text)
+    return text
+
+
 def public_workspace(workspace: Workspace) -> Dict[str, Any]:
     """The JSON shape the browser sees. Never leaks host paths."""
     return {
@@ -713,8 +756,8 @@ def public_workspace(workspace: Workspace) -> Dict[str, Any]:
         "worker_id": workspace.worker_id,
         "created_at": workspace.created_at,
         "updated_at": workspace.updated_at,
-        "error": workspace.error,
-        "result": workspace.result,
+        "error": scrub_host_paths(workspace.error or "") or None,
+        "result": _scrub_result(workspace.result),
     }
 
 

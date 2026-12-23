@@ -331,3 +331,31 @@ def test_daily_run_window_is_enforced(tmp_path, monkeypatch):
         store.submit_run(created.workspace_id, user_id="carol",
                          command="python3 main.py", timeout=10, artifacts=None)
     assert "daily run limit" in str(exc.value)
+
+
+@pytest.mark.unit
+def test_public_workspace_scrubs_host_paths():
+    """The browser must not learn the deployment layout.
+
+    Worker stdout, staging errors and artifact text can carry
+    /srv/agent-sandbox, /var/lib/typomaster or /opt/typomaster paths; the JSON
+    the user sees replaces them with <path>.
+    """
+    result = {
+        "ok": False,
+        "stdout": "Permission denied: '/srv/agent-sandbox/work/w/main.py'",
+        "stderr": "File \"/var/lib/typomaster/sandbox/queue.json\"",
+        "artifacts": {
+            "out.txt": {"text": "/srv/agent-sandbox/work/w/out.txt"},
+            "bad": {"error": "/opt/typomaster/data/x"},
+        },
+    }
+    workspace = ws.Workspace(workspace_id="w", user_id="u", name="p",
+                             status="failed", command="python3 x.py",
+                             error="/opt/typomaster/data/sandbox/workspaces/e2e/w: denied",
+                             result=result)
+    public = ws.public_workspace(workspace)
+    rendered = str(public)
+    for host_prefix in ("/srv/agent-sandbox", "/var/lib/typomaster", "/opt/typomaster"):
+        assert host_prefix not in rendered
+    assert "<path>" in public["error"]
