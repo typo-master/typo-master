@@ -27,6 +27,9 @@ from app.backend.sandbox_control import (
     SandboxJobQueue,
     RunnerTokenStore,
 )
+from src.agent_framework.logger import get_logger
+
+logger = get_logger(__name__)
 
 router = APIRouter(prefix="/api/v1/sandbox", tags=["sandbox"])
 
@@ -253,23 +256,43 @@ async def report_result(job_id: str, request: ResultRequest,
     job = _queue.get(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="unknown job")
-    # Only the worker that holds the lease may report on it. Without this, any
-    # valid token could complete another worker's job: the forged payload was
-    # stored (flagged unverified) and the real worker's genuine result was then
-    # refused with 404 — attacker-chosen output reaching the user.
-    if job.worker_id != worker["worker_id"]:
-        raise HTTPException(status_code=403, detail="job is not leased to this worker")
     if job.state in {"done", "failed"}:
         raise HTTPException(status_code=409, detail="job already finished")
-    # Verify the worker's receipt: signed with this worker's key, for this job,
-    # for the nonce the control plane issued. A result whose signature does not
-    # verify is refused outright; it must never complete (and thereby discard)
-    # a real job. Replay/tamper is an attack, not a transient error to store.
+    # Authority to complete a job comes from the *signed receipt*, not from the
+    # lease record. The signature is an HMAC over the whole result (job id,
+    # tenant, the dispatch nonce, output) keyed with this worker's own token-
+    # derived secret, so a worker that did not run this job cannot produce it.
+    #
+    # Checking the lease record instead was wrong in two ways:
+    #   * It lost real work. Any lease reassignment — the sweeper requeueing a
+    #     job whose heartbeat was briefly late, or a control-plane restart —
+    #     made the worker that actually ran the job get a 403 and, after five
+    #     retries, throw the genuine result away (measured in production:
+    #     `heartbeat 200` then `result 403` on the same job).
+    #   * A rogue token still could not pass verification, so the lease check
+    #     added no security beyond what the signature already gives.
+    # The signature is verified *before* anything is stored, and the result is
+    # refused outright if it does not verify.
+    #
+    # The nonce pins the result to the dispatch the worker was handed, so a
+    # worker that reuses an old job body cannot complete a re-dispatched job.
     receipt_note = _verify_receipt(job, payload, worker["_token"])
     if not receipt_note["verified"]:
+        logger.warning(
+            "result refused: job %s from worker record %s did not verify (%s)",
+            job_id, worker["worker_id"], "; ".join(receipt_note["problems"]),
+        )
         raise HTTPException(
             status_code=400,
             detail=f"result receipt did not verify: {'; '.join(receipt_note['problems'])}",
+        )
+    if job.worker_id != worker["worker_id"]:
+        # Accepted, but note the drift: the lease record and the executor's
+        # token disagree (requeue/restart). Worth a line so an operator can see
+        # how often dispatch identity moves under a live job.
+        logger.info(
+            "result for job %s accepted from worker record %s; lease held by %s",
+            job_id, worker["worker_id"], job.worker_id,
         )
     if not _queue.finish(job_id, payload, receipt=receipt_note):
         raise HTTPException(status_code=404, detail="unknown job")

@@ -62,7 +62,10 @@ def test_a_worker_cannot_report_another_workers_job():
         "job_id": victim_job.id, "ok": True, "returncode": 0,
         "stdout": "FORGED", "worker_id": "victim",   # no signature
     }, headers=rogue_auth)
-    assert forged.status_code in {403, 409}, forged.text
+    # A forged result is refused because its *receipt* does not verify (400),
+    # not because of the lease record: the signature is the authority, so a
+    # token that cannot sign for this job can never complete it.
+    assert forged.status_code in {400, 403, 409}, forged.text
     job = sr._queue.get(victim_job.id)
     assert job.state == "leased", "a rogue report must not complete the job"
     assert not (job.result or {}).get("stdout")
@@ -142,3 +145,40 @@ def test_a_stolen_token_cannot_flood_claim():
     finally:
         sr._CLAIM_PER_MINUTE = original
         sr._CLAIM_BUCKET.clear()
+
+
+@pytest.mark.unit
+def test_a_genuine_result_survives_a_lease_reassignment():
+    """Measured in production: the sweeper requeued a job whose heartbeat was a
+    moment late, and the worker that had actually run it then got `403` on its
+    report, retried five times, and threw the genuine result away
+    (`heartbeat 200` followed by `result 403` on the same job). The signed
+    receipt is the authority to complete a job, so a requeue must not discard
+    the real output."""
+    from agent_sandbox.channel import ResultReceipt, sign_result
+
+    sr, client = _app()
+    token, auth = _issue(sr, "real-worker")
+    job = sr._queue.enqueue(argv=["/bin/true"], tenant_id="alice")
+    _claim(client, auth, capabilities=["sandbox"])
+    assert job.worker_id == sr._tokens.validate(token)["worker_id"]
+
+    # The sweeper requeues the lease (a late heartbeat): the job is now queued
+    # with no lease holder, but the real worker still holds its signed body.
+    with sr._queue._lock:
+        job.state, job.worker_id = "queued", None
+        if job.id not in sr._queue._queue:
+            sr._queue._queue.append(job.id)
+
+    receipt = ResultReceipt(job_id=job.id, worker_id="real-worker",
+                            tenant_id=job.tenant_id, nonce=job.nonce, ok=True,
+                            returncode=0, stdout="REAL", stderr="")
+    posted = client.post(f"/api/v1/sandbox/jobs/{job.id}/result", json={
+        "job_id": job.id, "worker_id": "real-worker", "tenant_id": job.tenant_id,
+        "nonce": job.nonce, "ok": True, "returncode": 0, "stdout": "REAL",
+        "signature": sign_result(receipt, token),
+    }, headers=auth)
+    assert posted.status_code == 200, posted.text
+    stored = sr._queue.get(job.id)
+    assert stored.state == "done"
+    assert stored.result["stdout"] == "REAL"

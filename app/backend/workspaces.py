@@ -101,6 +101,14 @@ def _env_int(name: str, default: int) -> int:
 MAX_WORKSPACES_PER_USER = _env_int("TYPOMASTER_MAX_WORKSPACES_PER_USER", 20)
 MAX_RUNS_PER_DAY_PER_USER = _env_int("TYPOMASTER_MAX_RUNS_PER_DAY_PER_USER", 200)
 MAX_ACTIVE_RUNS_PER_USER = _env_int("TYPOMASTER_MAX_ACTIVE_RUNS_PER_USER", 2)
+# Refuse a new upload when the filesystem the staging dir lives on is nearly
+# full. Each account can hold MAX_WORKSPACES_PER_USER × 32 MB of unpacked
+# staging, and the control plane shares its disk with the database and the
+# rest of the host: a full disk here takes the API down for *everyone*, so
+# this is a hard gate rather than a warning.
+MIN_FREE_BYTES_FOR_UPLOAD = _env_int(
+    "TYPOMASTER_MIN_FREE_BYTES_FOR_UPLOAD", 512 * 1024 * 1024
+)
 
 
 class _RunWindow:
@@ -446,6 +454,19 @@ class WorkspaceStore:
             raise WorkspaceError(
                 f"upload is larger than {MAX_UPLOAD_BYTES // (1024 * 1024)} MB"
             )
+        # Disk headroom: staging shares a filesystem with the database and the
+        # rest of the service. A full disk there is an outage for every user,
+        # not just the uploader, so refuse while there is still room to answer.
+        if MIN_FREE_BYTES_FOR_UPLOAD:
+            try:
+                free = shutil.disk_usage(self.staging_root).free
+            except OSError:
+                free = None
+            if free is not None and free < MIN_FREE_BYTES_FOR_UPLOAD:
+                raise WorkspaceError(
+                    "the service is out of storage for new uploads right now; "
+                    "try again later"
+                )
         # Per-user cap: every row keeps a staging tree on the shared data dir and
         # can be re-run; without a cap one account can fill the disk. A storage
         # object without the counter (older deployments, test doubles) skips the
@@ -600,8 +621,19 @@ class WorkspaceStore:
         if workspace is None or workspace.user_id != user_id:
             raise WorkspaceError("workspace not found")
         if workspace.job_id:
+            # A *running* job must not simply be dropped from the queue: the
+            # worker still holds it, keeps executing, then reports to an id the
+            # queue no longer knows (404) and retries five times before giving
+            # up — and its work dir is never cleaned because cleanup happens
+            # only after a result is produced. Signal a cancel instead (the
+            # worker stops at the next heartbeat and reports normally), and
+            # only discard a job nobody is executing.
             try:
-                self.queue.discard(workspace.job_id)
+                outcome = self.queue.cancel(workspace.job_id)
+                # Only a *leased* job has a worker executing it; everything
+                # else can be dropped outright (nobody will ever report).
+                if outcome != "signalled":
+                    self.queue.discard(workspace.job_id)
             except Exception:  # noqa: BLE001 - best effort
                 pass
         shutil.rmtree(self._staging_for(workspace), ignore_errors=True)

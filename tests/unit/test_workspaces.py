@@ -373,3 +373,132 @@ def test_workspace_job_cleans_up_its_worker_dir(tmp_path):
                      command="python3 main.py", timeout=10, artifacts=None)
     assert queue.jobs, "no job was enqueued"
     assert queue.jobs[-1]["policy"].get("cleanup_work_dir") is True
+
+
+@pytest.mark.unit
+def test_delete_of_a_running_job_signals_cancel_instead_of_dropping_it(tmp_path):
+    """Measured in production: deleting a workspace whose job was leased dropped
+    the job from the queue, so the worker's report hit a 404 five times and its
+    work dir was never cleaned. A leased job must be *cancelled*, not discarded."""
+    from dataclasses import dataclass, field
+    from typing import Any, Dict
+
+    @dataclass
+    class _Job:
+        id: str
+        argv: list = field(default_factory=list)
+        policy: Dict[str, Any] = field(default_factory=dict)
+        env: Dict[str, Any] = field(default_factory=dict)
+        work_subdir: str = ""
+        artifacts: list = field(default_factory=list)
+        files: Dict[str, str] = field(default_factory=dict)
+        tenant_id: str = ""
+        agent_type: str = "shell"
+        secret_env: list = field(default_factory=list)
+        requires: list = field(default_factory=list)
+        lease_seconds: float = 60.0
+
+    class Queue:
+        def __init__(self, outcome):
+            self.outcome = outcome
+            self.cancelled = []
+            self.discarded = []
+            self.jobs = []
+
+        def enqueue(self, **kwargs):
+            job = _Job(id=f"job-{len(self.jobs)}", **kwargs)
+            self.jobs.append(job)
+            return job
+
+        def cancel(self, job_id):
+            self.cancelled.append(job_id)
+            return self.outcome
+
+        def discard(self, job_id):
+            self.discarded.append(job_id)
+            return True
+
+        def get(self, job_id):
+            return None
+
+    class Storage:
+        def __init__(self):
+            self.rows = {}
+
+        def save_workspace(self, data):
+            self.rows[data["workspace_id"]] = dict(data)
+
+        def get_workspace(self, wid):
+            return self.rows.get(wid)
+
+        def delete_workspace(self, wid):
+            return bool(self.rows.pop(wid, None))
+
+        def _load_json(self, payload):
+            return payload
+
+    # A leased job: the worker is executing it right now.
+    queue = Queue(outcome="signalled")
+    store = ws.WorkspaceStore(Storage(), str(tmp_path), queue, None)
+    created = store.create(user_id="alice", name="p",
+                           payload=_zip([("main.py", "print(1)")]),
+                           filename="p.zip")
+    ran = store.submit_run(created.workspace_id, user_id="alice",
+                           command="python3 main.py", timeout=10, artifacts=None)
+    job_id = ran.job_id
+    store.delete(created.workspace_id, "alice")
+    assert queue.cancelled == [job_id]
+    # Not discarded: dropping it is exactly what produced the 404 retries.
+    assert queue.discarded == []
+
+    # A queued job nobody holds can still be dropped outright.
+    queue2 = Queue(outcome="dropped")
+    store2 = ws.WorkspaceStore(Storage(), str(tmp_path), queue2, None)
+    created2 = store2.create(user_id="alice", name="p",
+                             payload=_zip([("main.py", "print(1)")]),
+                             filename="p.zip")
+    ran2 = store2.submit_run(created2.workspace_id, user_id="alice",
+                             command="python3 main.py", timeout=10, artifacts=None)
+    store2.delete(created2.workspace_id, "alice")
+    assert queue2.discarded == [ran2.job_id]
+
+
+@pytest.mark.unit
+def test_upload_is_refused_when_the_disk_is_nearly_full(tmp_path, monkeypatch):
+    monkeypatch.setattr(ws, "MIN_FREE_BYTES_FOR_UPLOAD", 10**15)
+
+    class Queue:
+        jobs = []
+
+        def enqueue(self, **kwargs):
+            return type("J", (), {"id": "j"})()
+
+        def cancel(self, job_id):
+            return "dropped"
+
+        def discard(self, job_id):
+            return True
+
+        def get(self, job_id):
+            return None
+
+    class Storage:
+        counts = {}
+
+        def count_user_workspaces(self, uid, statuses=None):
+            return self.counts.get(uid, 0)
+
+        def save_workspace(self, data):
+            pass
+
+        def get_workspace(self, wid):
+            return None
+
+        def _load_json(self, payload):
+            return payload
+
+    store = ws.WorkspaceStore(Storage(), str(tmp_path), Queue(), None)
+    with pytest.raises(ws.WorkspaceError) as exc:
+        store.create(user_id="alice", name="p", payload=_zip([("a", "x")]),
+                     filename="p.zip")
+    assert "out of storage" in str(exc.value)
