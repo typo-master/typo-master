@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import io
 import json
+import contextlib
 import os
 import re
 import posixpath
@@ -93,6 +94,23 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_bounded(name: str, default: int, low: int, high: int) -> int:
+    """An env int clamped to a sane range, so a typo cannot disable a gate."""
+    value = _env_int(name, default)
+    return max(low, min(value, high))
+
+
+# The *job body* re-ships the unpacked tree to the worker on every run, so the
+# worker's per-job input budget (4 MB decoded by default) — not the 32 MB
+# archive cap — is the real ceiling. An archive that unpacks to more used to be
+# accepted and then fail on every run with "input file is too large"; refuse it
+# at upload time instead, where the user can shrink it. Raise this only
+# together with the worker's own budget/ceiling.
+MAX_RUN_INPUT_BYTES = _env_bounded(
+    "TYPOMASTER_WORKSPACE_MAX_INPUT_BYTES", 4_000_000, 1_000_000, 32_000_000
+)
+
+
 # Per-user quotas. The endpoint is open to *any* logged-in user, and there is
 # no global rate limiter in front of it: without these, one account can fill the
 # shared staging disk (8 MB upload -> 32 MB unpacked each) and block every
@@ -102,13 +120,22 @@ MAX_WORKSPACES_PER_USER = _env_int("TYPOMASTER_MAX_WORKSPACES_PER_USER", 20)
 MAX_RUNS_PER_DAY_PER_USER = _env_int("TYPOMASTER_MAX_RUNS_PER_DAY_PER_USER", 200)
 MAX_ACTIVE_RUNS_PER_USER = _env_int("TYPOMASTER_MAX_ACTIVE_RUNS_PER_USER", 2)
 # Refuse a new upload when the filesystem the staging dir lives on is nearly
-# full. Each account can hold MAX_WORKSPACES_PER_USER × 32 MB of unpacked
-# staging, and the control plane shares its disk with the database and the
-# rest of the host: a full disk here takes the API down for *everyone*, so
+# full. Each account can hold MAX_WORKSPACES_PER_USER × MAX_RUN_INPUT_BYTES of
+# unpacked staging, and the control plane shares its disk with the database and
+# the rest of the host: a full disk here takes the API down for *everyone*, so
 # this is a hard gate rather than a warning.
 MIN_FREE_BYTES_FOR_UPLOAD = _env_int(
     "TYPOMASTER_MIN_FREE_BYTES_FOR_UPLOAD", 512 * 1024 * 1024
 )
+
+# Resource bounds a workspace job asks for. The worker clamps these again
+# against its own ceiling, so this is the *product's* share of a shared
+# worker, not a promise: 1 GiB address space, 128 processes, 120 s CPU.
+WORKSPACE_RESOURCE_POLICY = {
+    "max_address_space_mb": _env_int("TYPOMASTER_WORKSPACE_MAX_MEMORY_MB", 1024),
+    "max_processes": _env_int("TYPOMASTER_WORKSPACE_MAX_PROCS", 128),
+    "max_cpu_seconds": _env_int("TYPOMASTER_WORKSPACE_MAX_CPU_SECONDS", 120),
+}
 
 
 class _RunWindow:
@@ -177,20 +204,26 @@ def _safe_member_path(name: str) -> Optional[str]:
     return "/".join(parts)
 
 
-def extract_archive(payload: bytes, filename: str, destination: str) -> int:
+def extract_archive(payload: bytes, filename: str, destination: str,
+                    max_unpacked: Optional[int] = None) -> int:
     """Unpack a .zip / .tar(.gz) into ``destination``; return the file count.
 
     The destination must be empty and inside the workspace root. Members are
     validated one by one, symlinks and devices are refused outright, and both
-    the member count and the unpacked size are capped.
+    the member count and the unpacked size are capped. ``max_unpacked`` lets a
+    caller (workspaces) apply the tighter budget its job body must honour.
     """
+    budget = int(max_unpacked or MAX_ARCHIVE_UNPACKED_BYTES)
     os.makedirs(destination, exist_ok=True)
     name = (filename or "").lower()
     count = 0
 
     def _check_budget(current: int, incoming: int) -> int:
-        if current + incoming > MAX_ARCHIVE_UNPACKED_BYTES:
-            raise WorkspaceError("archive unpacks to more than the allowed size")
+        if current + incoming > budget:
+            raise WorkspaceError(
+                "archive unpacks to more than the allowed size "
+                f"({budget / (1024 * 1024):.1f} MB after decompression)"
+            )
         return current + incoming
 
     if name.endswith(".zip"):
@@ -198,13 +231,17 @@ def extract_archive(payload: bytes, filename: str, destination: str) -> int:
             archive = zipfile.ZipFile(io.BytesIO(payload))
         except zipfile.BadZipFile as exc:
             raise WorkspaceError(f"not a valid zip archive: {exc}") from exc
-        with archive:
+        # A rejected archive must not leave half of itself on disk: the caller
+        # removes the staging dir today, but not every caller did (or will).
+        with archive, contextlib.ExitStack() as staged:
+            staged.callback(shutil.rmtree, destination, True)
             unpacked = 0
             for info in archive.infolist():
                 if info.is_dir():
                     continue
-                if info.file_size and info.file_size > MAX_ARCHIVE_UNPACKED_BYTES:
-                    raise WorkspaceError("archive member is too large")
+                if info.file_size and info.file_size > budget:
+                    raise WorkspaceError(
+                        f"archive member {info.filename!r} is too large on its own")
                 rel = _safe_member_path(info.filename)
                 if rel is None:
                     continue
@@ -216,6 +253,7 @@ def extract_archive(payload: bytes, filename: str, destination: str) -> int:
                 os.makedirs(os.path.dirname(target), exist_ok=True)
                 with archive.open(info) as source, open(target, "wb") as sink:
                     shutil.copyfileobj(source, sink)
+            staged.pop_all()
         return count
 
     if name.endswith(".tar") or name.endswith(".tar.gz") or name.endswith(".tgz"):
@@ -224,7 +262,8 @@ def extract_archive(payload: bytes, filename: str, destination: str) -> int:
             archive = tarfile.open(fileobj=io.BytesIO(payload), mode=mode)
         except tarfile.TarError as exc:
             raise WorkspaceError(f"not a valid tar archive: {exc}") from exc
-        with archive:
+        with archive, contextlib.ExitStack() as staged:
+            staged.callback(shutil.rmtree, destination, True)
             unpacked = 0
             for member in archive.getmembers():
                 if member.isdir():
@@ -250,6 +289,7 @@ def extract_archive(payload: bytes, filename: str, destination: str) -> int:
                     continue
                 with source, open(target, "wb") as sink:
                     shutil.copyfileobj(source, sink)
+            staged.pop_all()
         return count
 
     raise WorkspaceError("supported archives: .zip, .tar, .tar.gz, .tgz")
@@ -407,7 +447,8 @@ class WorkspaceStore:
             created_at=str(row.get("created_at") or ""),
             updated_at=str(row.get("updated_at") or ""),
             result=self.storage._load_json(row.get("result_json")),
-            error=row.get("error"),
+            error=row.get("error_text"),
+            cancel_requested=bool(row.get("cancel_requested")),
         )
 
     def save(self, workspace: Workspace) -> None:
@@ -484,7 +525,13 @@ class WorkspaceStore:
         )
         staging = self._staging_for(workspace)
         try:
-            file_count = extract_archive(payload, filename, staging)
+            # The tighter of the queue-body budget and the generic cap: the
+            # job re-ships this tree on every run, so unpacking more than the
+            # worker will accept would only fail later, per run.
+            file_count = extract_archive(
+                payload, filename, staging,
+                max_unpacked=min(MAX_ARCHIVE_UNPACKED_BYTES, MAX_RUN_INPUT_BYTES),
+            )
         except WorkspaceError:
             shutil.rmtree(staging, ignore_errors=True)
             raise
@@ -543,7 +590,14 @@ class WorkspaceStore:
                         "reset_work_dir": True,
                         # A workspace re-ships its files every run; keeping the
                         # worker's copy only grows the shared disk.
-                        "cleanup_work_dir": True},
+                        "cleanup_work_dir": True,
+                        # Ask for a bounded share of the worker, not bwrap's
+                        # 4 GiB default: measured, a job allocating 1.8 GB on
+                        # the 2 GB worker ran the host down to ~0.1 GB free and
+                        # survived only on swap. The worker clamps these to its
+                        # own ceiling; asking for less here keeps one user's
+                        # job from starving the machine other users run on.
+                        **WORKSPACE_RESOURCE_POLICY},
                 # No credentials travel with a user job. HOME points at the job's
                 # own tree so any CLI state a tool writes stays inside it.
                 env={"HOME": ".", "GIT_TERMINAL_PROMPT": "0"},
@@ -597,8 +651,11 @@ class WorkspaceStore:
                 except OSError:
                     continue
                 total += len(data)
-                if total > MAX_ARCHIVE_UNPACKED_BYTES:
-                    raise WorkspaceError("workspace files exceed the allowed size")
+                if total > MAX_RUN_INPUT_BYTES:
+                    raise WorkspaceError(
+                        "workspace files are larger than one run may ship "
+                        f"({MAX_RUN_INPUT_BYTES // (1024 * 1024)} MB); remove large files"
+                    )
                 encoded[rel] = base64.b64encode(data).decode("ascii")
         return encoded
 

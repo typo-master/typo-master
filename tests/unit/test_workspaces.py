@@ -49,7 +49,8 @@ def test_archive_traversal_is_refused(member):
     destination = tempfile.mkdtemp()
     with pytest.raises(ws.WorkspaceError):
         ws.extract_archive(_zip([(member, "x")]), "evil.zip", destination)
-    assert os.listdir(destination) == []
+    # A rejected archive is cleaned up, so there is nothing left to list.
+    assert not os.path.exists(destination) or os.listdir(destination) == []
 
 
 @pytest.mark.unit
@@ -502,3 +503,125 @@ def test_upload_is_refused_when_the_disk_is_nearly_full(tmp_path, monkeypatch):
         store.create(user_id="alice", name="p", payload=_zip([("a", "x")]),
                      filename="p.zip")
     assert "out of storage" in str(exc.value)
+
+
+@pytest.mark.unit
+def test_rows_round_trip_the_error_and_cancel_flag(tmp_path):
+    """A failure reason must survive a reload.
+
+    The store writes ``error`` under the column ``error_text``; the row
+    mapping used to read back ``row.get("error")``, so every message the user
+    saw at failure time vanished on the next read (the page showed a bare
+    "failed" with the stderr collapsed). The cancel flag had the same bug.
+    """
+    class Storage:
+        rows = {}
+
+        def save_workspace(self, data):
+            self.rows[data["workspace_id"]] = dict(data)
+
+        def get_workspace(self, wid):
+            row = self.rows.get(wid)
+            if not row:
+                return None
+            # Mirror what MySQL returns: the column names, not the dataclass.
+            return {
+                "workspace_id": row["workspace_id"],
+                "user_id": row["user_id"],
+                "name": row.get("name") or "",
+                "status": row.get("status") or "created",
+                "job_id": row.get("job_id") or "",
+                "worker_id": row.get("worker_id"),
+                "file_count": row.get("file_count") or 0,
+                "command": row.get("command") or "",
+                "timeout": row.get("timeout") or 300,
+                "cancel_requested": row.get("cancel_requested") or False,
+                "result_json": row.get("result"),
+                "error_text": row.get("error"),
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            }
+
+        def _load_json(self, payload):
+            return payload
+
+    store = ws.WorkspaceStore(Storage(), str(tmp_path), None, None)
+    made = store.create(user_id="alice", name="p",
+                        payload=_zip([("a.py", "print(1)")]), filename="p.zip")
+    made.status = "failed"
+    made.error = "the job was lost (queue pruned it); run it again"
+    made.cancel_requested = True
+    store.save(made)
+    reloaded = store.get(made.workspace_id)
+    assert reloaded.error == made.error
+    assert reloaded.cancel_requested is True
+    assert ws.public_workspace(reloaded)["error"] == made.error
+
+
+@pytest.mark.unit
+def test_archive_over_the_job_input_budget_is_refused_at_upload(tmp_path):
+    """The run body ships the unpacked tree; refuse at upload, not per run.
+
+    Measured: a 5.5 MB text tree (11 kB gzipped, accepted by the 8 MB upload
+    cap) was created, then every run failed with "input file 'big.txt' is too
+    large" because the worker's per-job input budget is 4 MB.
+    """
+    class Queue:
+        jobs = []
+
+        def enqueue(self, **kwargs):
+            return type("J", (), {"id": "j"})()
+
+        def cancel(self, job_id):
+            return "dropped"
+
+        def discard(self, job_id):
+            return True
+
+        def get(self, job_id):
+            return None
+
+    class Storage:
+        rows = {}
+
+        def count_user_workspaces(self, uid, statuses=None):
+            return 0
+
+        def save_workspace(self, data):
+            self.rows[data["workspace_id"]] = data
+
+        def get_workspace(self, wid):
+            return self.rows.get(wid)
+
+        def _load_json(self, payload):
+            return payload
+
+    store = ws.WorkspaceStore(Storage(), str(tmp_path), Queue(), None)
+    # Two members under the per-file cap but over the total: exercises the
+    # cumulative budget rather than the single-member shortcut.
+    half = "x" * 2_200_000
+    payload = _zip([("a.txt", half), ("b.txt", half)])
+    with pytest.raises(ws.WorkspaceError) as exc:
+        store.create(user_id="alice", name="p", payload=payload, filename="p.zip")
+    assert "allowed size" in str(exc.value)
+    # The generic archive helper keeps the 32 MB cap for other callers.
+    assert ws.MAX_ARCHIVE_UNPACKED_BYTES >= 32 * 1024 * 1024
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("kind", ["zip", "tar"])
+def test_a_rejected_archive_leaves_nothing_on_disk(tmp_path, kind, monkeypatch):
+    """Measured: a zip over the member cap left 50 files staged before raising.
+
+    ``create`` cleans the staging dir on error, but ``extract_archive`` is a
+    reusable helper and the cleanup belongs at the point of failure.
+    """
+    monkeypatch.setattr(ws, "MAX_ARCHIVE_MEMBERS", 50)
+    members = [(f"f{i}.txt", "x") for i in range(60)]
+    payload = _zip(members) if kind == "zip" else _tar(
+        [(name, data.encode(), "file") for name, data in members])
+    destination = str(tmp_path / "stage")
+    with pytest.raises(ws.WorkspaceError):
+        ws.extract_archive(payload, f"big.{kind}", destination,
+                           max_unpacked=10**9)
+    assert not os.path.exists(destination)

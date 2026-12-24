@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # 从仓库同步到 landui-001 并重启 TypoMaster。
-# 用法: ./scripts/redeploy-landui-001.sh [源目录，默认仓库根]
+# 用法: ./scripts/redeploy-landui-001.sh [--dry-run|-n] [源目录，默认仓库根]
+#
+# 不加 --dry-run 时也会先跑一遍 dry-run 打印将要删除的文件再正式同步；
+# 加 --dry-run 只做这一步然后退出。
 #
 # --delete 很危险：少写一个 --exclude 就会删掉服务器上的运行时数据。
 # 2026-12-24 因此删掉了 /opt/typomaster/data/sandbox（worker 注册表 + 队列），
@@ -8,7 +11,16 @@
 # 没有对应目录的路径，都必须列在 RUNTIME_PATHS 里（下面有强制校验）。
 set -euo pipefail
 
-SRC="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+PREVIEW_ONLY=0
+SRC=""
+for arg in "$@"; do
+  case "${arg}" in
+    --dry-run|-n) PREVIEW_ONLY=1 ;;
+    -*) echo "未知选项: ${arg}" >&2; exit 2 ;;
+    *) SRC="${arg}" ;;
+  esac
+done
+SRC="${SRC:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 REMOTE="landui-001:/opt/typomaster"
 
 # 服务器自己生成、绝不能同步也绝不能删除的路径。
@@ -62,6 +74,11 @@ done
 echo "== 先看会删什么（dry-run）=="
 rsync -az --delete --dry-run --itemize-changes "${ARGS[@]}" "${SRC}/" "${REMOTE}/" \
   | grep -E '^\*deleting' || echo "(无删除项)"
+
+if [[ "${PREVIEW_ONLY}" -eq 1 ]]; then
+  echo "== --dry-run：到此为止，未做任何改动 =="
+  exit 0
+fi
 
 echo "== 正式同步 =="
 rsync -az --delete "${ARGS[@]}" "${SRC}/" "${REMOTE}/"
