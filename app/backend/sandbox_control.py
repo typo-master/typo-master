@@ -32,9 +32,10 @@ logger = get_logger(__name__)
 # The closed capability set, mirrored from ``agent_sandbox.capabilities`` as
 # data (not imported): a worker cannot widen routing by exporting a new name,
 # and a job cannot ask for something the protocol does not define. Keep the two
-# lists identical; the workspace flow depends on sandbox/files/artifacts/reset.
+# lists identical; the workspace flow depends on sandbox/files/artifacts/reset,
+# and ``cgroup-limits`` is what lets it require a per-job kernel resource box.
 KNOWN_CAPABILITIES = frozenset({"sandbox", "files", "artifacts", "reset",
-                                "network", "net-isolated"})
+                                "network", "net-isolated", "cgroup-limits"})
 
 
 def satisfies(advertised, requires) -> bool:

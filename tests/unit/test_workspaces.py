@@ -225,7 +225,10 @@ def test_workspace_job_requires_the_capabilities_it_relies_on(tmp_path):
     store.submit_run(created.workspace_id, user_id="alice",
                      command="python3 main.py", timeout=10, artifacts=None)
     job_kwargs = store.queue.jobs[-1]
-    assert set(["sandbox", "files", "artifacts", "reset"]) <= set(job_kwargs["requires"])
+    # Every requirement the product's promise depends on is declared, including
+    # the per-job kernel cgroup: without it the worker could only offer rlimits.
+    assert set(job_kwargs["requires"]) == set(ws.WORKSPACE_REQUIRES)
+    assert "cgroup-limits" in job_kwargs["requires"]
     assert "network" not in job_kwargs["requires"]
 
 
@@ -625,3 +628,237 @@ def test_a_rejected_archive_leaves_nothing_on_disk(tmp_path, kind, monkeypatch):
         ws.extract_archive(payload, f"big.{kind}", destination,
                            max_unpacked=10**9)
     assert not os.path.exists(destination)
+
+
+@pytest.mark.unit
+def test_control_plane_capability_set_mirrors_the_sandbox_protocol():
+    """The routing set must equal the worker's closed set, not a superset.
+
+    The control plane keeps the list as data (it does not import the worker
+    package), so nothing stops the two drifting. A capability the protocol adds
+    but the control plane does not know means a job can never be routed to the
+    worker that has it; the reverse means a job can request something no worker
+    can ever advertise and wait forever. Requiring cgroup-limits on every
+    workspace run makes that failure mode a hang for every user, so the mirror
+    is asserted here rather than trusted.
+    """
+    from app.backend import sandbox_control as sc
+    from agent_sandbox import capabilities as worker_caps
+
+    assert sc.KNOWN_CAPABILITIES == frozenset(worker_caps.CAPABILITIES)
+    assert "cgroup-limits" in sc.KNOWN_CAPABILITIES
+    # The worker only advertises the cgroup capability when a kernel cgroup is
+    # actually usable there; the name must still be in the protocol's closed set.
+    advertised = worker_caps.worker_capabilities(
+        sandbox_available=True, allow_network=False, cgroup_isolated=True)
+    assert "cgroup-limits" in advertised
+    assert "network" not in advertised
+    # Not advertised when the kernel box is unusable, which is what makes the
+    # workspace job wait instead of silently running with rlimits only.
+    assert "cgroup-limits" not in worker_caps.worker_capabilities(
+        sandbox_available=True, allow_network=False, cgroup_isolated=False)
+
+
+@pytest.mark.unit
+def test_routing_requires_the_cgroup_capability():
+    """A worker without a per-job cgroup never receives a workspace job.
+
+    ``satisfies`` is the gate the queue uses; a worker advertising every other
+    requirement but not ``cgroup-limits`` must not match, or the product would
+    silently fall back to the rlimit-only execution it deliberately rejects.
+    """
+    from app.backend import sandbox_control as sc
+
+    requires = list(ws.WORKSPACE_REQUIRES)
+    assert "cgroup-limits" in requires
+    full = [c for c in requires if c != "cgroup-limits"]
+    assert sc.satisfies(full, requires) is False
+    assert sc.satisfies(full + ["cgroup-limits"], requires) is True
+
+
+@pytest.mark.unit
+def test_queued_run_without_a_matching_worker_says_why(tmp_path, monkeypatch):
+    """A run no live worker can take must not look like it is about to start."""
+    from app.backend import sandbox_routes as sr
+
+    class _S:
+        rows = {}
+
+        def save_workspace(self, d):
+            self.rows[d["workspace_id"]] = d
+
+        def get_workspace(self, wid):
+            return self.rows.get(wid)
+
+    class _Q:
+        def enqueue(self, **kwargs):
+            return type("J", (), {"id": "job-wait"})()
+
+    monkeypatch.setattr(ws, "_store",
+                        ws.WorkspaceStore(_S(), str(tmp_path), _Q(), None))
+    sr._tokens = __import__(
+        "app.backend.sandbox_control", fromlist=["x"]).RunnerTokenStore()
+    sr._worker_hello = {}
+
+    workspace = ws.Workspace(workspace_id="w", user_id="u", name="p",
+                             status="queued", job_id="job-wait",
+                             command="python3 main.py")
+    public = ws.public_workspace(workspace)
+    assert "waiting" in public
+    assert "no sandbox worker is connected" in public["waiting"]["reason"]
+    assert public["waiting"]["requires"] == list(ws.WORKSPACE_REQUIRES)
+
+
+@pytest.mark.unit
+def test_a_worker_without_the_cgroup_capability_is_named_as_the_blocker(tmp_path,
+                                                                       monkeypatch):
+    """When the only worker lacks cgroup-limits, the page names that capability."""
+    import time
+
+    from app.backend import sandbox_control as sc
+    from app.backend import sandbox_routes as sr
+
+    class _S:
+        rows = {}
+
+    monkeypatch.setattr(ws, "_store", ws.WorkspaceStore(_S(), str(tmp_path), None, None))
+    tokens = sc.RunnerTokenStore()
+    record = tokens.list_workers()[0] if tokens.list_workers() else None
+    if record is None:
+        tokens.issue("rlim-worker")
+        record = tokens.list_workers()[-1]
+    sr._tokens = tokens
+    sr._worker_hello = {record["worker_id"]: {
+        "last_seen": time.time(),
+        "capabilities": ["sandbox", "files", "artifacts", "reset"],
+    }}
+
+    workspace = ws.Workspace(workspace_id="w", user_id="u", name="p",
+                             status="queued", job_id="job-1")
+    reason = ws.public_workspace(workspace)["waiting"]["reason"]
+    assert "cgroup-limits" in reason
+    # The other requirements are present, so only the missing one is reported.
+    assert "reset" not in reason
+
+
+@pytest.mark.unit
+def test_a_busy_queue_on_a_matching_worker_is_not_called_a_mismatch(tmp_path,
+                                                                   monkeypatch):
+    """Waiting for a free slot is normal; only a capability gap is an error."""
+    import time
+
+    from app.backend import sandbox_control as sc
+    from app.backend import sandbox_routes as sr
+
+    class _S:
+        rows = {}
+
+    monkeypatch.setattr(ws, "_store", ws.WorkspaceStore(_S(), str(tmp_path), None, None))
+    tokens = sc.RunnerTokenStore()
+    tokens.issue("full-worker")
+    record = tokens.list_workers()[-1]
+    sr._tokens = tokens
+    sr._worker_hello = {record["worker_id"]: {
+        "last_seen": time.time(),
+        "capabilities": list(ws.WORKSPACE_REQUIRES),
+    }}
+    workspace = ws.Workspace(workspace_id="w", user_id="u", name="p",
+                             status="queued", job_id="job-1")
+    assert "waiting" not in ws.public_workspace(workspace)
+
+
+@pytest.mark.unit
+def test_a_finished_run_stores_the_sandbox_lifecycle(tmp_path):
+    """The row keeps the signed sandbox blob (cgroup on/off, released, limits)."""
+    blob = {"id": "job-9f", "cgroup": True, "reason": "", "released": True,
+            "oom_killed": False, "leftover_killed": False,
+            "work_dir": "worker-job-9f",
+            "limits": {"memory.max": "1073741824", "pids.max": "136"}}
+
+    class _Job:
+        state = "done"
+        worker_id = "w1"
+        result = {"ok": True, "returncode": 0, "stdout": "hi", "stderr": "",
+                  "sandboxed": True, "artifacts": {}, "sandbox": blob}
+        receipt = {"verified": True, "problems": []}
+
+    class _Q:
+        def get(self, job_id):
+            return _Job()
+
+    class _S:
+        rows = {}
+
+        def save_workspace(self, d):
+            self.rows[d["workspace_id"]] = d
+
+        def list_workspaces_by_status(self, statuses):
+            return [r for r in self.rows.values() if r["status"] in statuses]
+
+        def _load_json(self, p):
+            return p
+
+    storage = _S()
+    store = ws.WorkspaceStore(storage, str(tmp_path), _Q(), None)
+    workspace = ws.Workspace(workspace_id="w", user_id="u", name="p",
+                             status="running", job_id="job-1")
+    store.save(workspace)
+    assert store.sync_once() == 1
+    stored = storage.rows["w"]
+    assert stored["status"] == "done"
+    info = stored["result"]["sandbox"]
+    assert info["cgroup"] is True and info["released"] is True
+    assert info["limits"]["memory.max"] == "1073741824"
+    # A rogue worker's oversized blob is capped before it reaches the row.
+    oversized = {"cgroup": True, "reason": "x" * 5000, "junk": ["y" * 500] * 40}
+    assert len(ws._bounded_sandbox(oversized)["reason"]) == 400
+    assert len(ws._bounded_sandbox(oversized)["junk"]) == 16
+
+
+@pytest.mark.unit
+def test_the_browser_never_sees_host_names_from_the_sandbox_blob():
+    """The public blob drops the cgroup id and work-dir name, keeps the verdict."""
+    result = {"sandbox": {"id": "job-abc", "work_dir": "worker-job-abc",
+                          "cgroup": True,
+                          "reason": "cannot create cgroup /sys/fs/cgroup/x: denied",
+                          "released": True, "limits": {"memory.max": "1073741824"}}}
+    public = ws.public_workspace(ws.Workspace(workspace_id="w", user_id="u",
+                                              name="p", status="done",
+                                              result=result))
+    info = public["result"]["sandbox"]
+    assert "id" not in info and "work_dir" not in info
+    assert info["cgroup"] is True and info["released"] is True
+    rendered = str(public)
+    assert "job-abc" not in rendered and "worker-job" not in rendered
+
+
+@pytest.mark.unit
+def test_two_workers_each_with_half_the_capabilities_do_not_match(tmp_path,
+                                                                  monkeypatch):
+    """Requirements must all sit on *one* worker, not across the fleet."""
+    import time
+
+    from app.backend import sandbox_control as sc
+    from app.backend import sandbox_routes as sr
+
+    class _S:
+        rows = {}
+
+    monkeypatch.setattr(ws, "_store", ws.WorkspaceStore(_S(), str(tmp_path), None, None))
+    tokens = sc.RunnerTokenStore()
+    for label in ("sandbox-only", "files-only"):
+        tokens.issue(label)
+    records = tokens.list_workers()
+    a, b = records[-2]["worker_id"], records[-1]["worker_id"]
+    now = time.time()
+    sr._tokens = tokens
+    # Between them the two workers cover every requirement, but neither one
+    # alone does: one lacks the cgroup box, the other is not a sandbox at all.
+    sr._worker_hello = {
+        a: {"last_seen": now, "capabilities": ["sandbox", "files", "artifacts", "reset"]},
+        b: {"last_seen": now, "capabilities": ["cgroup-limits"]},
+    }
+    workspace = ws.Workspace(workspace_id="w", user_id="u", name="p",
+                             status="queued", job_id="job-1")
+    reason = ws.public_workspace(workspace)["waiting"]["reason"]
+    assert "no single connected worker" in reason

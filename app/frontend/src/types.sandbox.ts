@@ -14,6 +14,17 @@ export interface WorkspaceArtifact {
   error?: string;
 }
 
+// The per-task sandbox the job ran in, as the worker signed it. `cgroup` false
+// means the kernel enforced nothing beyond rlimits, and `reason` says why.
+export interface WorkspaceSandboxInfo {
+  cgroup?: boolean;
+  reason?: string;
+  oom_killed?: boolean;
+  released?: boolean;
+  leftover_killed?: boolean;
+  limits?: Record<string, string>;
+}
+
 export interface WorkspaceResult {
   ok?: boolean;
   returncode?: number | null;
@@ -25,6 +36,12 @@ export interface WorkspaceResult {
   artifacts?: Record<string, WorkspaceArtifact>;
   receipt_verified?: boolean;
   receipt_problems?: string[];
+  sandbox?: WorkspaceSandboxInfo;
+}
+
+export interface WorkspaceWaiting {
+  reason: string;
+  requires: string[];
 }
 
 export interface WorkspaceRecord {
@@ -39,6 +56,7 @@ export interface WorkspaceRecord {
   updated_at: string;
   error: string | null;
   result: WorkspaceResult | null;
+  waiting?: WorkspaceWaiting | null;
 }
 
 export interface WorkspaceRunnerRow {

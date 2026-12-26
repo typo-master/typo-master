@@ -424,7 +424,29 @@ export default function SandboxPage() {
                         <span>exit {result.returncode}</span>
                       )}
                       {result?.timed_out && <span className="sbx-status is-bad">超时</span>}
+                      {result?.sandbox?.cgroup === true && (
+                        <span>
+                          <ShieldCheck size={14} /> 独立 cgroup{result.sandbox.oom_killed ? " · 触发内存上限" : ""}
+                        </span>
+                      )}
+                      {result?.sandbox?.cgroup === false && (
+                        <span className="is-bad">
+                          <ShieldSlash size={14} /> 仅 rlimit（无 cgroup）
+                        </span>
+                      )}
                     </div>
+
+                    {result?.sandbox?.cgroup === false && Boolean(result.sandbox.reason) && (
+                      <p className="sbx-note">
+                        {`内核未提供每任务 cgroup：${result.sandbox.reason}`}
+                      </p>
+                    )}
+
+                    {active.status === "queued" && active.waiting?.reason && (
+                      <p className="sbx-note">
+                        <WarningCircle size={12} /> {active.waiting.reason}
+                      </p>
+                    )}
 
                     {active.error && (
                       <div className="sbx-io is-empty">

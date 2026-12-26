@@ -235,6 +235,11 @@ class ResultRequest(BaseModel):
     # Files the job asked to be sent back (path -> {"text": ...}); capped by the
     # worker, and re-capped here so a rogue worker cannot inflate the store.
     artifacts: Dict[str, Any] = Field(default_factory=dict)
+    # The per-task sandbox's lifecycle (cgroup on/off and why, released, …).
+    # It travels inside the signed receipt, so it must be part of the payload
+    # the control plane rebuilds to verify — a model that dropped it turned
+    # every honest result from a sandbox-reporting worker into a 400.
+    sandbox: Dict[str, Any] = Field(default_factory=dict)
     # Receipt: identity of the worker and the job it actually ran, plus the
     # signature that binds the payload to both.
     worker_id: str = ""
@@ -315,6 +320,10 @@ def _verify_receipt(job, payload: Dict[str, Any], token: str) -> Dict[str, Any]:
         timed_out=bool(payload.get("timed_out")), cancelled=bool(payload.get("cancelled")),
         sandboxed=bool(payload.get("sandboxed", True)),
         error=payload.get("error"), artifacts=payload.get("artifacts") or {},
+        # The worker signs the per-task sandbox's lifecycle along with the
+        # output. Rebuilding the receipt without it made every result from a
+        # worker that reports one fail verification.
+        sandbox=payload.get("sandbox") or {},
     )
     problems: list[str] = []
     if receipt.nonce != job.nonce:

@@ -460,3 +460,49 @@ def test_dispatch_signature_verifies_as_the_worker_sees_it():
         issued_at=parsed.issued_at,
     )
     verify_job(envelope, wire["signature"], token)   # raises on mismatch
+
+
+@pytest.mark.unit
+def test_a_result_reporting_its_sandbox_lifecycle_verifies():
+    """The sandbox blob is inside the signed receipt, so the control plane must
+    rebuild the receipt with it.
+
+    The result model used to drop ``sandbox``: the worker signed a receipt that
+    included it, the control plane rebuilt one without it, the HMACs differed
+    and *every* honest result from a sandbox-reporting worker was refused with
+    400. This is the round trip that catches that.
+    """
+    from agent_sandbox.channel import ResultReceipt, sign_result
+
+    app = FastAPI()
+    app.include_router(sr.router)
+    from fastapi.testclient import TestClient
+
+    client = TestClient(app)
+    token = sr._tokens.issue("sbx")
+    job = sr._queue.enqueue(argv=["/bin/true"], requires=["sandbox", "cgroup-limits"])
+    job.nonce = "nonce-1"
+    auth = {"Authorization": f"Bearer {token}"}
+    blob = {"id": "job-abc123", "cgroup": True, "reason": "", "released": True,
+            "limits": {"memory.max": "1132462080"}}
+    receipt = ResultReceipt(job_id=job.id, worker_id="w1", tenant_id=job.tenant_id,
+                            nonce=job.nonce, ok=True, returncode=0, stdout="hi",
+                            stderr="", sandbox=blob)
+    resp = client.post(f"/api/v1/sandbox/jobs/{job.id}/result", json={
+        "job_id": job.id, "worker_id": "w1", "tenant_id": job.tenant_id,
+        "nonce": job.nonce, "ok": True, "returncode": 0, "stdout": "hi",
+        "stderr": "", "sandbox": blob,
+        "signature": sign_result(receipt, token),
+    }, headers=auth)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["receipt_verified"] is True
+    assert sr._queue.get(job.id).result["sandbox"] == blob
+    # A payload whose blob disagrees with the signed one is refused, not stored.
+    tampered = dict(blob, released=False)
+    resp = client.post(f"/api/v1/sandbox/jobs/{job.id}/result", json={
+        "job_id": job.id, "worker_id": "w1", "tenant_id": job.tenant_id,
+        "nonce": job.nonce, "ok": True, "returncode": 0, "stdout": "hi",
+        "stderr": "", "sandbox": tampered,
+        "signature": sign_result(receipt, token),
+    }, headers=auth)
+    assert resp.status_code in (400, 409)

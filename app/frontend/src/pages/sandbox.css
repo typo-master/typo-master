@@ -94,6 +94,7 @@
 
 .sbx-meta-row { display: flex; flex-wrap: wrap; gap: var(--s-200); margin: var(--s-100) 0 var(--s-200); font-size: var(--t-xs); color: var(--ink-faint); }
 .sbx-meta-row span { display: inline-flex; align-items: center; gap: var(--s-25); }
+.sbx-meta-row span.is-bad { color: var(--danger); }
 
 .sbx-io {
   border: 1px solid var(--hairline);

@@ -137,6 +137,19 @@ WORKSPACE_RESOURCE_POLICY = {
     "max_cpu_seconds": _env_int("TYPOMASTER_WORKSPACE_MAX_CPU_SECONDS", 120),
 }
 
+# Capabilities a workspace job needs from the worker that runs it. Declared
+# once: the submission uses it, and the read side uses the same list to explain
+# why a queued run has not started (a queue that silently holds a job no
+# worker can match looks like a hang).
+#
+#   * `net-isolated` is deliberately absent: the job asks for no network at all,
+#     so it already runs in an empty network namespace.
+#   * `cgroup-limits` is required because the caller asked for a bounded share
+#     of a shared worker: without a per-job kernel cgroup the worker could only
+#     promise rlimits, and the measured failure was one job drawing the 2 GB
+#     worker down to ~0.1 GB.
+WORKSPACE_REQUIRES = ["sandbox", "files", "artifacts", "reset", "cgroup-limits"]
+
 
 class _RunWindow:
     """Per-user sliding one-day window for run submissions (in-process).
@@ -547,6 +560,7 @@ class WorkspaceStore:
         return workspace
 
     # -- run --------------------------------------------------------------- #
+
     def submit_run(self, workspace_id: str, *, user_id: str, command: str,
                    timeout: Optional[float],
                    artifacts: Optional[List[str]]) -> Workspace:
@@ -588,8 +602,9 @@ class WorkspaceStore:
                 # from an empty tree so stale artefacts cannot leak between runs.
                 policy={"network": False, "timeout": effective_timeout,
                         "reset_work_dir": True,
-                        # A workspace re-ships its files every run; keeping the
-                        # worker's copy only grows the shared disk.
+                        # The worker now removes its job root unconditionally
+                        # (it owns the path it minted), so this flag is only a
+                        # belt for an older worker that still reads it.
                         "cleanup_work_dir": True,
                         # Ask for a bounded share of the worker, not bwrap's
                         # 4 GiB default: measured, a job allocating 1.8 GB on
@@ -608,11 +623,10 @@ class WorkspaceStore:
                 tenant_id=str(user_id),
                 agent_type="shell",
                 secret_env=[],
-                # This flow ships files in the job body and always runs offline;
-                # only a worker that advertises exactly that gets the job.
-                # `net-isolated` is not required: the job asks for no network at
-                # all, so it is already in an empty network namespace.
-                requires=["sandbox", "files", "artifacts", "reset"],
+                # What this job needs from the worker (single source: see
+                # WORKSPACE_REQUIRES), so the queue routes it only to a worker
+                # that can keep the promises the product makes.
+                requires=list(WORKSPACE_REQUIRES),
             )
         except Exception as exc:  # noqa: BLE001 - queue persistence issues surface
             raise WorkspaceError(f"could not submit the job: {exc}") from exc
@@ -736,6 +750,10 @@ class WorkspaceStore:
                     "artifacts": _bounded_artifacts(result.get("artifacts")),
                     "receipt_verified": bool(verdict.get("verified")),
                     "receipt_problems": list(verdict.get("problems") or []),
+                    # The per-task sandbox the job ran in: its cgroup (kernel
+                    # limit or rlimits only, and why), whether it was released,
+                    # whether a leftover was killed. Signed by the worker.
+                    "sandbox": _bounded_sandbox(result.get("sandbox")),
                 }
                 if workspace.cancel_requested or result.get("cancelled"):
                     workspace.status = "cancelled"
@@ -836,9 +854,124 @@ def scrub_host_paths(text: str) -> str:
     return text
 
 
+def _bounded_sandbox(raw: Any) -> Dict[str, Any]:
+    """Keep a signed sandbox blob small enough to store on a workspace row.
+
+    The worker's own ``as_dict`` is already small; this re-caps it so a rogue
+    worker cannot inflate the result column. Unknown keys are kept (the worker
+    may learn to report more), but only scalars, lists of scalars and the
+    ``limits`` mapping.
+    """
+    if not isinstance(raw, dict):
+        return {}
+    out: Dict[str, Any] = {}
+    for key, value in list(raw.items())[:16]:
+        name = str(key)[:40]
+        if isinstance(value, (bool, int, float)) or value is None:
+            out[name] = value
+        elif isinstance(value, str):
+            out[name] = value[:400]
+        elif isinstance(value, dict):
+            out[name] = {str(k)[:40]: (
+                v if isinstance(v, (bool, int, float)) or v is None else str(v)[:80]
+            ) for k, v in list(value.items())[:8]}
+        elif isinstance(value, (list, tuple)):
+            out[name] = [
+                v if isinstance(v, (bool, int, float)) or v is None else str(v)[:80]
+                for v in list(value)[:16]
+            ]
+    return out
+
+
+# Fields of the worker's `sandbox` lifecycle blob that a browser may see. The
+# cgroup id and the work-dir name are deliberately dropped: the first names
+# host kernel state, the second is a host directory name. A job that reports a
+# new key does not widen this surface by itself.
+_PUBLIC_SANDBOX_FIELDS = (
+    "cgroup", "reason", "oom_killed", "released", "leftover_killed",
+)
+
+
+def _public_sandbox_info(result: Dict[str, Any]) -> Dict[str, Any]:
+    """Trim the worker's sandbox blob to what a user may be shown."""
+    raw = result.get("sandbox")
+    if not isinstance(raw, dict) or not raw:
+        return result
+    info: Dict[str, Any] = {}
+    for key in _PUBLIC_SANDBOX_FIELDS:
+        if key in raw:
+            value = raw[key]
+            info[key] = value if isinstance(value, (bool, int, float)) else str(value)[:400]
+    limits = raw.get("limits")
+    if isinstance(limits, dict):
+        # Kernel limit values as text ("268435456"), no paths.
+        info["limits"] = {str(k)[:40]: str(v)[:80] for k, v in list(limits.items())[:8]}
+    out = dict(result)
+    out["sandbox"] = info
+    return out
+
+
+def _capability_wait_reason(workspace: Workspace) -> Optional[str]:
+    """Why this queued run has no worker, if that is the honest answer.
+
+    The queue only evaluates a worker's capabilities at claim time, so a job
+    whose requirements no live worker advertises stays "queued" indefinitely
+    and looks like a hang. Reports the *missing* capabilities, computed from
+    the live hello records, rather than a generic "still waiting".
+    """
+    if workspace.status != "queued":
+        return None
+    store = _store
+    if store is None or not workspace.job_id:
+        return None
+    try:
+        from app.backend import sandbox_routes as control
+
+        require = set(WORKSPACE_REQUIRES)
+        alive: List[Dict[str, Any]] = []
+        import time
+
+        now = time.time()
+        for record in control._tokens.list_workers():
+            if record.get("revoked"):
+                continue
+            hello = control._worker_hello.get(record["worker_id"], {})
+            seen = hello.get("last_seen")
+            if seen and now - seen < 300:
+                alive.append(hello)
+        if not alive:
+            return "no sandbox worker is connected right now; the run starts when one comes online"
+        best = max(len(set(h.get("capabilities") or []) & require) for h in alive)
+        missing = sorted(require - set().union(
+            *[set(h.get("capabilities") or []) for h in alive]))
+        if best == len(require):
+            # A matching worker exists; the queue is just busy. Not a mismatch.
+            return None
+        if missing:
+            return ("no connected worker advertises "
+                    + ", ".join(missing)
+                    + "; the run waits for a worker with a per-job kernel cgroup")
+        # Each requirement exists somewhere, but not all on one worker: the
+        # queue needs a single worker that covers the whole set.
+        return ("no single connected worker advertises all of "
+                + ", ".join(sorted(require))
+                + "; the run waits for one worker that can host a per-job kernel cgroup")
+    except Exception:  # noqa: BLE001 - a read must never fail on a status line
+        logger.debug("capability wait probe failed", exc_info=True)
+        return None
+
+
+def _workspace_requires() -> List[str]:
+    """What a run needs from its worker (copy, so callers cannot mutate it)."""
+    return list(WORKSPACE_REQUIRES)
+
+
 def public_workspace(workspace: Workspace) -> Dict[str, Any]:
     """The JSON shape the browser sees. Never leaks host paths."""
-    return {
+    result = _scrub_result(workspace.result)
+    if isinstance(result, dict):
+        result = _public_sandbox_info(result)
+    out: Dict[str, Any] = {
         "workspace_id": workspace.workspace_id,
         "name": workspace.name,
         "status": workspace.status,
@@ -849,8 +982,15 @@ def public_workspace(workspace: Workspace) -> Dict[str, Any]:
         "created_at": workspace.created_at,
         "updated_at": workspace.updated_at,
         "error": scrub_host_paths(workspace.error or "") or None,
-        "result": _scrub_result(workspace.result),
+        "result": result,
     }
+    # A run whose capabilities no live worker advertises must say so rather than
+    # look like it is about to start. Computed at read time from the live fleet:
+    # a worker matching the job later makes the line disappear on its own.
+    wait_reason = _capability_wait_reason(workspace)
+    if wait_reason:
+        out["waiting"] = {"reason": wait_reason, "requires": _workspace_requires()}
+    return out
 
 
 # One in-process window shared by all requests.
