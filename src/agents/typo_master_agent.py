@@ -32,6 +32,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional
 from ..agent_framework.agent_tools import TOOL_DEFINITIONS, build_handlers, wrap_as_sdk_tools
 from ..agent_framework.base_agent import AgentConfig, BaseAgent
 from ..agent_framework.claude_sdk_runtime import (
+    MCP_SERVER_NAME,
     ClaudeSdkConfig,
     build_mcp_server,
     build_options,
@@ -1054,7 +1055,19 @@ class TypoMasterAgent(BaseAgent):
             "repositories with too many PRs still awaiting review are delayed. Do not try to "
             "work around a skip; report it to the user with the reason.\n"
             "Be concise and report exactly what the tool results say; never claim a PR was "
-            "created unless create_pull_request returned a URL."
+            "created unless create_pull_request returned a URL.\n"
+            # Live checks (2026-12-27) caught the model inventing a shell tool
+            # (``mcp__claude-code__Bash``) and burning its whole turn budget on
+            # calls that no longer exist, which surfaced as a failed turn even
+            # after the question was answered. Built-in tools really are off
+            # (``tools=[]`` in build_options); say so here so the model stops
+            # guessing instead of discovering it the hard way.
+            "Tool policy: the only tools you can call are the MCP tools "
+            f"``mcp__{MCP_SERVER_NAME}__*`` listed in this session. There is no Bash, Read, "
+            "Write, Grep, Glob, or WebFetch, and no other MCP server; calling one fails. "
+            "When no listed tool fits the request, answer from what you and the conversation "
+            "already know, or say plainly that the request needs a capability you do not have. "
+            f"Do not try ``mcp__claude-code__*`` or other server names."
         )
 
     async def chat_stream(
