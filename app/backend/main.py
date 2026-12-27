@@ -1259,17 +1259,29 @@ async def run_workflow(
 
 
 @app.post("/api/v1/agent/goals/plan", response_model=GoalPlanResponse)
-async def plan_github_goal(request: GoalPlanRequest) -> GoalPlanResponse:
+async def plan_github_goal(
+    request: GoalPlanRequest,
+    current_user: Optional[Dict[str, Any]] = Depends(get_current_user),
+) -> GoalPlanResponse:
     """Create a read-only GitHub plan from a natural-language goal."""
+    # The planner prompts the model to decompose the goal; an anonymous caller
+    # has no allowance to draw on, so this endpoint requires a login like the
+    # other spend paths.
+    if current_user is None:
+        raise HTTPException(status_code=401, detail="Login required to plan a goal")
     result = await agent_runtime.plan_github_goal(
         goal=request.goal,
         limit=request.limit,
         min_stars=request.min_stars,
         github_token=request.github_token,
         llm_config=request.llm_config,
+        llm_user_id=current_user["user_id"],
+        quota_storage=_storage,
     )
     if not result.get("success", False):
         error = str(result.get("error", "goal planning failed"))
+        if result.get("code") == "llm_quota":
+            raise HTTPException(status_code=429, detail=error)
         status_code = 403 if "permission" in error.lower() else 400
         raise HTTPException(status_code=status_code, detail=error)
     plan_id = str(uuid.uuid4())
@@ -1366,6 +1378,10 @@ async def execute_skill(
         params=request.params,
         skill_definition=request.skill,
         conversation_id=request.conversation_id,
+        # A skill can prompt the model (ask_ai, custom "llm" executors, the
+        # PR writer) — it draws on the caller's free allowance like chat does.
+        llm_user_id=current_user["user_id"] if current_user else None,
+        quota_storage=_storage,
     )
 
     # Check for permission/security errors

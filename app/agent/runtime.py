@@ -35,7 +35,7 @@ from src.agent_framework.llm_credentials import (
     LLMCredential,
     LLMCredentialError,
     PlatformLLMConfig,
-    fingerprint as _llm_key_fingerprint,
+    fingerprint,
     resolve as resolve_llm_credential,
 )
 from src.agent_framework.permissions import (
@@ -77,6 +77,26 @@ _request_github_token: contextvars.ContextVar[Optional[str]] = contextvars.Conte
 # loop reuse the same endpoint/key instead of rebuilding from server config.
 _request_llm_credential: contextvars.ContextVar[Optional[LLMCredential]] = (
     contextvars.ContextVar("request_llm_credential", default=None)
+)
+
+# The allowance gate this request was admitted under, plus the sink/user that
+# bill it. Tools invoked inside the same loop (plan_github_goal,
+# execute_skill → ask_ai, web3_autopilot, ...) call the platform model too; they
+# must be gated and metered exactly like the chat that triggered them, or a
+# user could keep spending free tokens through tools after the chat gate.
+_request_quota_gate: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar(
+    "request_quota_gate", default=None
+)
+_request_usage_sink: contextvars.ContextVar[
+    Optional[Callable[[Dict[str, Any], LLMCredential, str], None]]
+] = contextvars.ContextVar("request_usage_sink", default=None)
+_request_llm_user_id: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "request_llm_user_id", default=None
+)
+
+# The ledger a tool-invoked chat (execute_skill → ask_ai) must reserve against.
+_request_quota_storage: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar(
+    "request_quota_storage", default=None
 )
 
 
@@ -148,6 +168,115 @@ def _settle_quota(quota_gate: Any, usage_event: Dict[str, Any]) -> Optional[Dict
     except Exception:  # pragma: no cover - metering is best effort
         logger.exception("llm quota settle failed; reply already served")
         return None
+
+
+def _platform_credential_for_tools() -> Optional[LLMCredential]:
+    """The platform credential for a model call made by a *tool*.
+
+    Tools normally inherit the chat's own credential from the ContextVar, so a
+    BYOK request's tools also spend the user's own key. A tool invoked outside
+    any chat (a skill started straight from the REST API, a background job) has
+    no inherited credential: it then runs on the platform gateway and must be
+    gated and metered by its own caller.
+    """
+    inherited = _request_llm_credential.get()
+    if inherited is not None:
+        return inherited
+    platform = PlatformLLMConfig.from_env()
+    if not platform.configured:
+        return None
+    return LLMCredential(
+        source="platform",
+        base_url=platform.base_url,
+        api_key=platform.api_key,
+        model=platform.model,
+        user_id=_request_llm_user_id.get(),
+        key_fingerprint=fingerprint(platform.api_key),
+    )
+
+
+def _llm_client_for_request(effective_config: Optional[Dict[str, Any]] = None):
+    """A legacy OpenAI-compatible client bound to this request's credential.
+
+    ``runtime.plan_github_goal``, the LLM skills and the plan/PR writers use the
+    one-shot ``OpenAICompatibleResponsesClient`` rather than the SDK loop; it
+    used to be built from *server* config, so a user's own key never drove it.
+    Build it per request from the credential the chat already resolved.
+    """
+    inherited = _request_llm_credential.get()
+
+    def from_credential(cred: Optional[LLMCredential]):
+        if cred is None:
+            return None
+        return OpenAICompatibleResponsesClient.from_request_config(
+            {"api_key": cred.api_key, "base_url": cred.base_url, "model": cred.model}
+        )
+
+    if inherited is not None:
+        return from_credential(inherited)
+    if isinstance(effective_config, dict) and (effective_config.get("api_key") or "").strip():
+        return OpenAICompatibleResponsesClient.from_request_config(effective_config)
+    return from_credential(_platform_credential_for_tools())
+
+
+@dataclass
+class _ToolLLMGate:
+    """Admission + settlement for one tool-initiated platform model call.
+
+    A tool call has no streaming usage event: it is either refused up front
+    (allowance gone → the tool returns the readable refusal instead of calling
+    the provider) or served and then settled at its real token total. The total
+    is taken from the client's own response where available, else from a rough
+    prompt estimate.
+    """
+
+    quota_gate: Any
+    usage_sink: Optional[Callable[[Dict[str, Any], LLMCredential, str], None]]
+    credential: Optional[LLMCredential]
+    conversation_id: str = ""
+    honest_settled: bool = False
+
+    def open(self) -> Optional[Dict[str, Any]]:
+        """Reserve the first token; ``None`` means the allowance is gone."""
+        if self.quota_gate is None:
+            return None
+        try:
+            if self.quota_gate.reserve():
+                return None
+        except Exception:  # pragma: no cover - never fail open on ledger errors
+            logger.exception("llm quota reserve failed; refusing the tool call")
+        try:
+            snap = self.quota_gate.snapshot()
+        except Exception:  # pragma: no cover
+            snap = None
+        from app.backend.llm_quota import refusal_message
+
+        return {"implied": refusal_message(snap), "quota": snap}
+
+    def settle(self, *, prompt_tokens: int, output_text: str = "", usage: Dict[str, Any] | None = None) -> None:
+        """Settle the served call. ``usage`` (if present) wins over estimates."""
+        if self.usage_sink is not None and self.credential is not None:
+            try:
+                event: Dict[str, Any] = {"input_tokens": 0, "output_tokens": 0}
+                if isinstance(usage, dict):
+                    event.update({
+                        "input_tokens": int(usage.get("prompt_tokens") or 0),
+                        "output_tokens": int(usage.get("completion_tokens") or 0),
+                    })
+                    self.honest_settled = bool(event["input_tokens"] or event["output_tokens"])
+                if not self.honest_settled:
+                    event["input_tokens"] = max(1, int(prompt_tokens))
+                    event["output_tokens"] = max(1, len(output_text) // 4)
+                _meter_usage(self.credential, event, self.usage_sink, self.conversation_id)
+            except Exception:  # pragma: no cover - metering must not break a tool
+                logger.exception("tool usage metering failed")
+        if self.quota_gate is not None:
+            extra = 0
+            if isinstance(usage, dict):
+                extra = int(usage.get("total_tokens") or 0)
+            if not extra:
+                extra = max(1, int(prompt_tokens)) + max(1, len(output_text) // 4)
+            _settle_quota(self.quota_gate, {"input_tokens": extra - 1, "output_tokens": 0})
 
 
 def _load_config() -> Dict[str, Any]:
@@ -340,8 +469,29 @@ class TypeAgentRuntime:
         self, goal: str, limit: int = 5, min_stars: int = 0,
         github_token: Optional[str] = None,
         llm_config: Optional[Dict[str, Any]] = None,
+        llm_user_id: Optional[str] = None,
+        quota_storage: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """Plan a goal across GitHub without mutating repositories."""
+        # A skill launched from inside a chat inherits the chat's user/ledger
+        # for this call; started straight from the REST API they are passed in.
+        tokens: List[Any] = []
+        if llm_user_id is not None:
+            tokens.append(_request_llm_user_id.set(llm_user_id))
+        if quota_storage is not None:
+            tokens.append(_request_quota_storage.set(quota_storage))
+        try:
+            return await self._plan_github_goal_inner(
+                goal, limit, min_stars, github_token, llm_config
+            )
+        finally:
+            for token in reversed(tokens):
+                token.var.reset(token)
+
+    async def _plan_github_goal_inner(
+        self, goal: str, limit: int, min_stars: int,
+        github_token: Optional[str], llm_config: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
         normalized_goal = (goal or "").strip()
         if not normalized_goal:
             return {"success": False, "mode": "goal_planning", "error": "goal is required"}
@@ -357,19 +507,78 @@ class TypeAgentRuntime:
         effective_llm_config = (
             llm_config if isinstance(llm_config, dict) else _request_llm_config.get()
         )
-        llm_client = (
-            OpenAICompatibleResponsesClient.from_request_config(effective_llm_config)
-            if isinstance(effective_llm_config, dict) else None
-        )
+        # The planner calls the model before it searches GitHub. Under BYOK it
+        # inherits the user's key from this request's chat; started straight
+        # from the REST API it runs on the platform gateway and draws on the
+        # caller's allowance, like any other platform-funded call.
+        llm_client = _llm_client_for_request(effective_llm_config)
+        tool_gate = self._tool_llm_gate(with_settler=True)
+        refusal = tool_gate.open() if tool_gate is not None else None
+        if refusal is not None:
+            return {
+                "success": False,
+                "mode": "goal_planning",
+                "code": "llm_quota",
+                "error": refusal["implied"],
+                "quota": refusal["quota"],
+            }
+        # The planner's prompt is built inside GoalPlanner; a rough estimate is
+        # all the settlement needs when the provider reports no usage.
         planner = GoalPlanner(
             GitHubClient(token=github_token or os.getenv("GITHUB_TOKEN")),
             llm_client=llm_client,
         )
         try:
-            return await asyncio.to_thread(planner.plan, normalized_goal, limit, min_stars)
+            result = await asyncio.to_thread(planner.plan, normalized_goal, limit, min_stars)
+            if tool_gate is not None:
+                tool_gate.settle(prompt_tokens=len(normalized_goal) // 4 + 700)
+            return result
         except Exception as exc:
             logger.exception("Goal planning failed")
             return {"success": False, "mode": "goal_planning", "error": str(exc)}
+
+    def _llm_client_for_this_request(self):
+        """The legacy client bound to this request's credential (tools use it)."""
+        return _llm_client_for_request(_request_llm_config.get())
+
+    def _tool_llm_gate(self, with_settler: bool = False) -> Optional[_ToolLLMGate]:
+        """Gate + settler for a model call this runtime makes outside chat.
+
+        Inside a chat the request's own gate/sink are inherited through the
+        ContextVars. A skill or goal-plan started straight from the REST API
+        has neither, yet still spends the platform key (``plan_github_goal``
+        built its client from server config), so one is built from the
+        storage/user the caller supplied on the request.
+        """
+        credential = _platform_credential_for_tools()
+        # ``with_settler`` marks a call this runtime performs itself and can
+        # settle (plan_github_goal). A web3 skill hands its LLM client to the
+        # orchestrator, which spends tokens this frame never sees; refusing a
+        # spent allowance up front is all it can honestly do.
+        if credential is None or not credential.is_platform:
+            return None  # BYOK or no platform gateway: nothing to gate
+        quota_gate = _request_quota_gate.get()
+        sink = _request_usage_sink.get()
+        if quota_gate is None:
+            storage = _request_quota_storage.get()
+            user_id = _request_llm_user_id.get()
+            if storage is not None and user_id:
+                from app.backend.llm_quota import StorageQuota
+
+                quota_gate = StorageQuota(storage, user_id)
+        if sink is None:
+            storage = _request_quota_storage.get()
+            if storage is not None and hasattr(storage, "record_llm_usage"):
+                def sink(record, _credential, _conversation, _storage=storage):
+                    try:
+                        _storage.record_llm_usage(record)
+                    except Exception:  # pragma: no cover - billing is best effort
+                        logger.exception("failed to record platform LLM usage")
+        return _ToolLLMGate(
+            quota_gate=quota_gate,
+            usage_sink=sink if with_settler else None,
+            credential=credential,
+        )
 
     async def list_skills(self) -> List[Dict[str, Any]]:
         return self._registry.list_skills()
@@ -552,6 +761,8 @@ class TypeAgentRuntime:
         params: Optional[Dict[str, Any]] = None,
         skill_definition: Optional[Dict[str, Any]] = None,
         conversation_id: str = "",
+        llm_user_id: Optional[str] = None,
+        quota_storage: Optional[Any] = None,
     ) -> Dict[str, Any]:
         normalized_name = (skill_name or "").strip()
         if not normalized_name:
@@ -573,9 +784,58 @@ class TypeAgentRuntime:
                 "error": f"Skill is disabled: {normalized_name}",
             }
 
-        # Custom executor has highest priority so user-installed skills can define their own runtime behavior.
+        # A skill started straight from the REST API runs outside any chat, so
+        # the request's user/ledger travel as explicit arguments; inside a chat
+        # they are inherited through the ContextVars below.
+        skill_user = llm_user_id if llm_user_id is not None else _request_llm_user_id.get()
+        skill_ledger = (
+            quota_storage if quota_storage is not None else _request_quota_storage.get()
+        )
+        tokens: List[Any] = []
+        if llm_user_id is not None:
+            tokens.append(_request_llm_user_id.set(llm_user_id))
+        if quota_storage is not None:
+            tokens.append(_request_quota_storage.set(quota_storage))
+        try:
+            return await self._execute_skill_inner(
+                normalized_name,
+                effective_skill=effective_skill,
+                normalized_params=normalized_params,
+                conversation_id=conversation_id,
+                skill_user=skill_user,
+                skill_ledger=skill_ledger,
+            )
+        finally:
+            for token in reversed(tokens):
+                token.var.reset(token)
+
+    async def _execute_skill_inner(
+        self,
+        normalized_name: str,
+        *,
+        effective_skill: Dict[str, Any],
+        normalized_params: Dict[str, Any],
+        conversation_id: str,
+        skill_user: Optional[str],
+        skill_ledger: Optional[Any],
+    ) -> Dict[str, Any]:
+        """The dispatch body of :meth:`execute_skill` (kept separate so the
+        request's user/ledger stay set for every branch, early returns too)."""
         executor = effective_skill.get("executor")
         if isinstance(executor, dict):
+            # A custom "llm" executor prompts the model: refuse a spent
+            # allowance before the body runs rather than after it spent money.
+            if str(executor.get("type", "")).strip().lower() in {"llm", "prompt"}:
+                gate = self._tool_llm_gate(with_settler=True)
+                refusal = gate.open() if gate is not None else None
+                if refusal is not None:
+                    return {
+                        "success": False,
+                        "mode": "custom_executor_llm",
+                        "code": "llm_quota",
+                        "error": refusal["implied"],
+                        "quota": refusal["quota"],
+                    }
             custom_result = await self._execute_custom_executor(
                 normalized_name,
                 executor=executor,
@@ -669,7 +929,10 @@ class TypeAgentRuntime:
                 ).strip()
                 if not prompt:
                     prompt = f"Execute skill {normalized_name} with params: {json.dumps(normalized_params, ensure_ascii=False)}"
-                chat_result = await self.chat(prompt, [], conversation_id=conversation_id)
+                chat_result = await self.chat(
+                    prompt, [], conversation_id=conversation_id,
+                    llm_user_id=skill_user, quota_storage=skill_ledger,
+                )
                 if not chat_result.get("success"):
                     return chat_result
                 return {
@@ -701,7 +964,10 @@ class TypeAgentRuntime:
             f"Parameters: {json.dumps(normalized_params, ensure_ascii=False)}\n"
             "Return concise execution guidance and expected outputs."
         )
-        fallback_result = await self.chat(fallback_prompt, [], conversation_id=conversation_id)
+        fallback_result = await self.chat(
+            fallback_prompt, [], conversation_id=conversation_id,
+            llm_user_id=skill_user, quota_storage=skill_ledger,
+        )
         if not fallback_result.get("success"):
             return {
                 "success": False,
@@ -841,7 +1107,11 @@ class TypeAgentRuntime:
                 }
             template = str(executor.get("prompt") or executor.get("template") or "").strip()
             prompt = template or f"Execute custom skill {skill_name} with params {json.dumps(params, ensure_ascii=False)}"
-            chat_result = await self.chat(prompt, [], conversation_id=conversation_id)
+            chat_result = await self.chat(
+                prompt, [], conversation_id=conversation_id,
+                llm_user_id=_request_llm_user_id.get(),
+                quota_storage=_request_quota_storage.get(),
+            )
             if not chat_result.get("success"):
                 return chat_result
             return {
@@ -858,6 +1128,19 @@ class TypeAgentRuntime:
         return {"success": False, "mode": "custom_executor", "error": f"Unsupported executor type: {executor_type}"}
 
     async def _execute_workflow_skill(self, skill_name: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        # Every branch below either drafts PR copy with the model (discovery /
+        # PR writer) or runs a typo workflow whose PR copy does: a spent
+        # allowance must refuse before a repo is cloned or a token is spent.
+        workflow_gate = self._tool_llm_gate(with_settler=False)
+        workflow_refusal = workflow_gate.open() if workflow_gate is not None else None
+        if workflow_refusal is not None:
+            return {
+                "success": False,
+                "mode": "workflow_skill",
+                "code": "llm_quota",
+                "error": workflow_refusal["implied"],
+                "quota": workflow_refusal["quota"],
+            }
         owner, repo = self._extract_owner_repo(params)
         days = int(params.get("days", 30))
         min_stars = int(params.get("minStars", params.get("min_stars", 100)))
@@ -950,7 +1233,7 @@ class TypeAgentRuntime:
                     query=params.get("query"),
                     languages=params.get("languages"),
                     kinds=params.get("kinds"),
-                    llm_client=getattr(self, "_llm_client", None),
+                    llm_client=self._llm_client_for_this_request(),
                 ),
             )
             return {
@@ -1007,6 +1290,19 @@ class TypeAgentRuntime:
 
         # 已登录用户传入的 token 优先；没有才回退到服务器配置。
         github_token = str(params.get("github_token") or "").strip() or resolve_github_token(os.getenv("GITHUB_TOKEN"))
+        # The PR writer calls the model to draft copy; a spent allowance must
+        # refuse before a repo is cloned or a token is spent. The write itself
+        # is settled by the orchestrator's own usage records where available.
+        web3_gate = self._tool_llm_gate(with_settler=True)
+        web3_refusal = web3_gate.open() if web3_gate is not None else None
+        if web3_refusal is not None:
+            return {
+                "success": False,
+                "mode": "web3_skill",
+                "code": "llm_quota",
+                "error": web3_refusal["implied"],
+                "quota": web3_refusal["quota"],
+            }
         client = GitHubClient(token=github_token)
         orch = ContributionOrchestrator(github_client=client)
 
@@ -1055,7 +1351,7 @@ class TypeAgentRuntime:
                 res = await asyncio.get_event_loop().run_in_executor(
                     None,
                     lambda: orch.contribute_typo_pr(
-                        owner, repo, create_pr=create_pr, llm_client=getattr(self, "_llm_client", None)
+                        owner, repo, create_pr=create_pr, llm_client=self._llm_client_for_this_request()
                     ),
                 )
                 return {
@@ -1073,7 +1369,7 @@ class TypeAgentRuntime:
                 res = await asyncio.get_event_loop().run_in_executor(
                     None,
                     lambda: orch.contribute_typo_pr(
-                        owner, repo, create_pr=create_pr, llm_client=getattr(self, "_llm_client", None)
+                        owner, repo, create_pr=create_pr, llm_client=self._llm_client_for_this_request()
                     ),
                 )
                 return {
@@ -1093,7 +1389,7 @@ class TypeAgentRuntime:
                     None,
                     lambda: orch.contribute_translation_pr(
                         owner, repo, target_lang=target_lang, create_pr=create_pr,
-                        llm_client=getattr(self, "_llm_client", None),
+                        llm_client=self._llm_client_for_this_request(),
                     ),
                 )
                 return {
@@ -1748,6 +2044,14 @@ class TypeAgentRuntime:
         )
         request_github = _request_github_token.set(github_token or None)
         request_credential = _request_llm_credential.set(credential)
+        # Tools invoked inside this request's loop (plan_github_goal,
+        # execute_skill, the web3/autopilot skills) spend the platform's money
+        # too: they must see the allowance this request was admitted under, the
+        # same usage_sink (so their tokens are billed), and the same user.
+        request_quota = _request_quota_gate.set(quota_gate)
+        request_usage_sink = _request_usage_sink.set(usage_sink)
+        request_llm_user = _request_llm_user_id.set(llm_user_id)
+        request_quota_store = _request_quota_storage.set(quota_storage)
         try:
             async for event in self._agent.chat_stream(
                 normalized,
@@ -1765,6 +2069,10 @@ class TypeAgentRuntime:
                         event = {**event, "quota": _settle_quota(quota_gate, event)}
                 yield event
         finally:
+            _request_quota_storage.reset(request_quota_store)
+            _request_llm_user_id.reset(request_llm_user)
+            _request_usage_sink.reset(request_usage_sink)
+            _request_quota_gate.reset(request_quota)
             _request_llm_credential.reset(request_credential)
             _request_github_token.reset(request_github)
             _request_llm_config.reset(config_token)

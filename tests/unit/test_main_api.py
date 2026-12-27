@@ -201,6 +201,95 @@ class TestSkillsEndpoint:
 
 
 @pytest.mark.unit
+class TestSkillSpendsTheAllowance:
+    """A skill from the REST API can prompt the model: it must draw on the
+    caller's free allowance exactly like chat, and a spent allowance is a
+    readable refusal rather than a silent platform spend."""
+
+    def test_skill_receives_the_users_ledger_and_identity(self, client):
+        from app.agent.runtime import agent_runtime as mocked_runtime
+
+        mocked_runtime.execute_skill.reset_mock()
+        mocked_runtime.execute_skill.return_value = {"success": True, "result": {}}
+        response = client.post(
+            "/api/v1/skills/execute",
+            json={"skill_name": "ask_ai", "params": {"question": "hi"}},
+        )
+        assert response.status_code == 200
+        kwargs = mocked_runtime.execute_skill.call_args.kwargs
+        assert kwargs["llm_user_id"] == "test-user"
+        assert kwargs["quota_storage"] is not None
+
+    def test_exhausted_allowance_skill_carries_the_readable_refusal(self, client):
+        from app.agent.runtime import agent_runtime as mocked_runtime
+        from app.backend import llm_quota
+
+        mocked_runtime.execute_skill.reset_mock()
+        mocked_runtime.execute_skill.side_effect = AsyncMock(return_value={
+            "success": False,
+            "mode": "llm_skill",
+            "code": "llm_quota",
+            "error": llm_quota.refusal_message({"granted": 10, "used": 10}),
+        })
+        response = client.post(
+            "/api/v1/skills/execute",
+            json={"skill_name": "ask_ai", "params": {"question": "hi"}},
+        )
+        # The skill contract is a JSON body, not an SSE error event; the
+        # refusal must still reach the caller verbatim.
+        assert response.status_code == 200
+        data = response.json()
+        mocked_runtime.execute_skill.side_effect = None
+        mocked_runtime.execute_skill.return_value = {"success": True, "result": {}}
+        assert data["success"] is False
+        assert "免费平台额度已用完" in (data.get("error") or "")
+
+
+@pytest.mark.unit
+class TestGoalPlanSpendsTheAllowance:
+
+    def test_goal_plan_requires_login(self, client):
+        from app.backend import main as main_module
+
+        prior = main_module.app.dependency_overrides.get(main_module.get_current_user)
+        main_module.app.dependency_overrides[main_module.get_current_user] = lambda: None
+        try:
+            response = client.post("/api/v1/agent/goals/plan", json={"goal": "security bugs"})
+        finally:
+            if prior is not None:
+                main_module.app.dependency_overrides[main_module.get_current_user] = prior
+            else:
+                main_module.app.dependency_overrides.pop(main_module.get_current_user, None)
+        assert response.status_code == 401
+
+    def test_goal_plan_passes_identity_and_ledger_to_the_runtime(self, client):
+        from app.agent.runtime import agent_runtime as mocked_runtime
+
+        mocked_runtime.plan_github_goal.reset_mock()
+        mocked_runtime.plan_github_goal.return_value = {
+            "success": True, "mode": "goal_planning", "strategy": {"goal": "x"}, "candidates": [],
+        }
+        response = client.post("/api/v1/agent/goals/plan", json={"goal": "security bugs"})
+        assert response.status_code == 200
+        kwargs = mocked_runtime.plan_github_goal.call_args.kwargs
+        assert kwargs["llm_user_id"] == "test-user"
+        assert kwargs["quota_storage"] is not None
+
+    def test_exhausted_allowance_goal_plan_is_a_readable_429(self, client):
+        from app.agent.runtime import agent_runtime as mocked_runtime
+        from app.backend import llm_quota
+
+        mocked_runtime.plan_github_goal.reset_mock()
+        mocked_runtime.plan_github_goal.return_value = {
+            "success": False, "code": "llm_quota",
+            "error": llm_quota.refusal_message({"granted": 5, "used": 5}),
+        }
+        response = client.post("/api/v1/agent/goals/plan", json={"goal": "security bugs"})
+        assert response.status_code == 429
+        assert "免费平台额度已用完" in response.json()["detail"]
+
+
+@pytest.mark.unit
 class TestPermissionsEndpoint:
     """Test permissions endpoints."""
 
