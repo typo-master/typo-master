@@ -55,6 +55,14 @@ _mock_agent_runtime.get_capabilities = AsyncMock(return_value={
     "skills": [],
     "mcp_servers": [],
 })
+_mock_agent_runtime.plan_github_goal = AsyncMock(return_value={
+    "success": True,
+    "mode": "goal_planning",
+    "strategy": {"goal": "test goal"},
+    "candidates": [],
+    "total_candidates": 0,
+    "requires_confirmation": True,
+})
 _mock_agent_runtime.list_skills = AsyncMock(return_value=[])
 _mock_agent_runtime.upsert_skill = AsyncMock(return_value={"success": True})
 _mock_agent_runtime.delete_skill = AsyncMock(return_value={"success": True})
@@ -92,6 +100,8 @@ class MemoryStorageMock:
     def __init__(self, *args, **kwargs):
         self._conversations = {}  # conv_id -> created_at
         self._messages = {}  # conv_id -> list of messages
+        self.users: dict = {}  # user_id -> user row (auth tests)
+        self.quota: dict = {}  # (user_id, period) -> [granted, used] (quota tests)
         self._workflow_tasks = {}  # task_id -> task_data
         self.database = kwargs.get('database', 'test_db')
 
@@ -104,6 +114,39 @@ class MemoryStorageMock:
         self._conversations.clear()
         self._messages.clear()
         self._workflow_tasks.clear()
+        self.quota.clear()
+        self.record_llm_usage_calls = []
+
+    # --- free platform-token allowance (same atomic conditional-update rule) ---
+
+    def get_llm_quota(self, user_id, period, grant=0):
+        row = self.quota.setdefault((user_id, period), [max(0, int(grant or 0)), 0])
+        return {"granted": row[0], "used": row[1]}
+
+    def reserve_llm_quota(self, user_id, period, tokens, grant=0):
+        row = self.quota.setdefault((user_id, period), [max(0, int(grant or 0)), 0])
+        if row[1] + int(tokens) <= row[0]:
+            row[1] += int(tokens)
+            return True
+        return False
+
+    def add_llm_quota_usage(self, user_id, period, tokens):
+        row = self.quota.setdefault((user_id, period), [0, 0])
+        row[1] += max(0, int(tokens))
+        return 1
+
+    def record_llm_usage(self, record):
+        recorded = getattr(self, "record_llm_usage_calls", None)
+        if recorded is None:
+            recorded = self.record_llm_usage_calls = []
+        if record.get("platform_funded"):
+            recorded.append(int(record.get("total_tokens") or 0))
+            return 1
+        return 0
+
+    def llm_usage_summary(self, user_id, since=None):
+        return {"calls": 0, "input_tokens": 0, "output_tokens": 0,
+                "total_tokens": 0, "amount_usd": 0}
 
     def create_conversation(self, conversation_id: str, created_at: str) -> None:
         self._conversations[conversation_id] = created_at
@@ -317,11 +360,30 @@ def client():
         if mod.startswith('app.backend') and mod != 'app.backend.storage':
             del sys.modules[mod]
 
+    # Seed an active user + JWT so login-guarded routes are reachable in tests.
+    # Real MySQLStorage rows carry both keys; seeded fixtures need both so code
+    # reading either spelling (current_user["user_id"] vs user["id"]) works.
+    _memory_storage.users["test-user"] = {
+        "id": "test-user", "user_id": "test-user",
+        "username": "tester", "is_active": True,
+    }
+    _memory_storage.get_user_by_id = lambda user_id: _memory_storage.users.get(user_id)
+
     # Import main - it will use our module-level mocks
     from app.backend import main as main_module
+    from app.backend.auth import create_jwt_token
 
-    # Create test client
+    # Create test client that sends an authenticated user by default.
+    # Control-plane routes (MCP install, permissions, SQL) require an admin
+    # login; the seeded test user is in the admin allowlist so those tests
+    # exercise the handler rather than the guard.
+    import os
+
+    os.environ.setdefault("TYPOMASTER_ADMIN_LOGINS", "tester")
     test_client = TestClient(main_module.app)
+    test_client.headers.update(
+        {"Authorization": f"Bearer {create_jwt_token('test-user', 'tester')}"}
+    )
 
     yield test_client
     test_client.close()

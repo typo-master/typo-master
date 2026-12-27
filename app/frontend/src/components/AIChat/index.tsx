@@ -3,8 +3,6 @@ import {
   Card,
   Input,
   Button,
-  Tag,
-  Typography,
   Space,
   Tooltip,
   Popconfirm,
@@ -19,6 +17,8 @@ import {
   LoadingOutlined,
   FullscreenOutlined,
   FullscreenExitOutlined,
+  UpOutlined,
+  DownOutlined,
   SettingOutlined,
   QuestionCircleOutlined,
 } from "@ant-design/icons";
@@ -27,6 +27,7 @@ import { createConversation, sendChatMessage, streamChatMessage, executeSkill as
 import type { StreamEvent } from "../../api";
 import { useConfig } from "../../config";
 import { useAuth } from "../../contexts/AuthContext";
+import { MagnifyingGlass, Target, GitPullRequest, ChatCircle } from "@phosphor-icons/react";
 import SkillList from "../SkillList";
 import LoginModal from "../LoginModal";
 import type { AgentSkill } from "../../db";
@@ -37,7 +38,6 @@ import AutocompleteDropdown, { type SlashCommand, type AutocompleteType } from "
 import SessionSidebar, { type ChatSession } from "./SessionSidebar";
 import MessageList from "./MessageList";
 
-const { Text } = Typography;
 const { TextArea } = Input;
 
 interface AIChatProps {
@@ -65,6 +65,14 @@ const generateDynamicCommands = (skills: AgentSkill[]): SlashCommand[] => {
 
 export default function AIChat({ agentId = "default", onExecuteSkill }: AIChatProps) {
   const { config } = useConfig();
+  const llmRequestConfig = useMemo(() => ({
+    enabled: config.llm.enabled,
+    base_url: config.llm.baseUrl,
+    model: config.llm.model,
+    api_key: config.llm.apiKey,
+    timeout: config.llm.timeout,
+    max_output_tokens: config.llm.maxOutputTokens,
+  }), [config.llm]);
   const { authenticated } = useAuth();
   const [loginModalOpen, setLoginModalOpen] = useState(false);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -74,6 +82,7 @@ export default function AIChat({ agentId = "default", onExecuteSkill }: AIChatPr
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [showSkillPanel, setShowSkillPanel] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [collapsed, setCollapsed] = useState(false);
   const [historyCollapsed, setHistoryCollapsed] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -89,10 +98,10 @@ export default function AIChat({ agentId = "default", onExecuteSkill }: AIChatPr
   const SLASH_COMMANDS = useMemo(() => [...BASE_COMMANDS, ...generateDynamicCommands(availableSkills)], [availableSkills]);
 
   const exampleCards = useMemo(() => [
-    { id: "web3", title: "Web3 空投项目搜索", description: "搜索适合贡献的 Web3 项目", icon: "🚀", color: "#22c55e", query: "搜索一些适合贡献的 Web3 项目" },
-    { id: "typo", title: "扫描代码拼写错误", description: "检测指定仓库的 typo 问题", icon: "🔍", color: "#3b82f6", query: "扫描 ethereum/solidity 仓库的 typo" },
-    { id: "github", title: "搜索热门项目", description: "按条件查找 GitHub 仓库", icon: "⭐", color: "#8b5cf6", query: "帮我找一些 stars 数超过 1000 的 Python 项目" },
-    { id: "chat", title: "AI 咨询", description: "询问开源贡献相关问题", icon: "💬", color: "#f59e0b", query: "如何参与开源项目的 typo 修复？" },
+    { id: "scan", title: "扫描一个仓库", description: "检查指定仓库的拼写与术语问题", icon: <MagnifyingGlass size={18} />, color: "var(--accent)", query: "扫描 ethereum/solidity 仓库的 typo" },
+    { id: "discover", title: "找可贡献的项目", description: "按星标与活跃度筛选目标仓库", icon: <Target size={18} />, color: "var(--accent)", query: "找一些 stars 超过 1000、适合贡献的 Python 项目" },
+    { id: "pr", title: "规划一次贡献", description: "从目标到候选 Issue / PR", icon: <GitPullRequest size={18} />, color: "var(--accent)", query: "帮我规划一次适合新手的开源贡献" },
+    { id: "ask", title: "咨询贡献规则", description: "提问开源协作相关问题", icon: <ChatCircle size={18} />, color: "var(--accent)", query: "如何参与开源项目的 typo 修复？" },
   ], []);
 
   // --- Effects ---
@@ -474,6 +483,11 @@ export default function AIChat({ agentId = "default", onExecuteSkill }: AIChatPr
           if (ev.type === "text_delta" || ev.type === "message") {
             return { text: ev.text ?? "", steps };
           }
+          if (ev.type === "error") {
+            // Endpoint-level refusals (e.g. the monthly free allowance is spent)
+            // must be shown in the reply, not silently dropped.
+            return { text: `⚠️ ${ev.message || ev.error || "请求失败"}`, steps };
+          }
           if (ev.type === "tool_use") {
             const step: ExecutionStep = {
               id: ev.id ?? `s-${steps.length}`,
@@ -506,7 +520,7 @@ export default function AIChat({ agentId = "default", onExecuteSkill }: AIChatPr
         try {
           let text = "";
           let steps: ExecutionStep[] = [];
-          for await (const ev of streamChatMessage(currentConversationId, content)) {
+          for await (const ev of streamChatMessage(currentConversationId, content, llmRequestConfig)) {
             streamed = true;
             const r = reduceStreamEvent(ev, steps);
             text += r.text;
@@ -523,14 +537,14 @@ export default function AIChat({ agentId = "default", onExecuteSkill }: AIChatPr
           // 流式失败：降级到 JSON 一次性返回
           let reply;
           try {
-            reply = await sendChatMessage(currentConversationId, content);
+            reply = await sendChatMessage(currentConversationId, content, llmRequestConfig);
           } catch (err: any) {
             if (err.message?.includes("conversation not found")) {
               const created = await createConversation();
               currentConversationId = created.conversation_id;
               setConversationId(currentConversationId);
               userMessage.conversationId = currentConversationId;
-              reply = await sendChatMessage(currentConversationId, content);
+              reply = await sendChatMessage(currentConversationId, content, llmRequestConfig);
             } else {
               throw err;
             }
@@ -566,36 +580,37 @@ export default function AIChat({ agentId = "default", onExecuteSkill }: AIChatPr
   };
 
   return (
-    <Card className="ai-chat-card" bordered={false}
-      style={{ borderRadius: 12, background: "#ffffff", boxShadow: "0 1px 3px rgba(0,0,0,0.05), 0 1px 2px rgba(0,0,0,0.03)", border: "1px solid #e5e7eb" }}
+    <Card className={`ai-chat-card${collapsed ? " is-collapsed" : ""}${isFullscreen ? " is-fullscreen" : ""}`} bordered={false}
       title={
         <Space size={10}>
-          <div style={{ width: 36, height: 36, borderRadius: 10, background: "#22c55e", display: "flex", alignItems: "center", justifyContent: "center" }}>
-            <RobotOutlined style={{ color: "#fff", fontSize: 18 }} />
-          </div>
-          <span style={{ fontWeight: 600, fontSize: 16, color: "#111827" }}>AI 助手</span>
-          {!config.llm.enabled && <Tag color="warning" style={{ borderRadius: 4, fontSize: 11, fontWeight: 500 }}>AI 未启用</Tag>}
+          <div className="ai-chat-mark"><RobotOutlined /></div>
+          <span className="ai-chat-title">AI 助手</span>
+          {!config.llm.enabled && <span className="ai-chat-badge">AI 未启用</span>}
         </Space>
       }
       extra={
         <Space size={6}>
+          <Tooltip title={collapsed ? "展开对话" : "收起对话"}>
+            <Button type="text" size="small" icon={collapsed ? <UpOutlined /> : <DownOutlined />} onClick={() => setCollapsed((v) => !v)} className="ai-chat-tool" />
+          </Tooltip>
           <Tooltip title={isFullscreen ? "退出全屏" : "全屏"}>
-            <Button type="text" size="small" icon={isFullscreen ? <FullscreenExitOutlined /> : <FullscreenOutlined />} onClick={() => setIsFullscreen(prev => !prev)} style={{ borderRadius: 8, width: 32, height: 32 }} />
+            <Button type="text" size="small" icon={isFullscreen ? <FullscreenExitOutlined /> : <FullscreenOutlined />} onClick={() => setIsFullscreen(prev => !prev)} className="ai-chat-tool" />
           </Tooltip>
           <Tooltip title="Skill 列表">
-            <Button type={showSkillPanel ? "primary" : "text"} size="small" icon={<ToolOutlined />} onClick={() => setShowSkillPanel(!showSkillPanel)} style={{ borderRadius: 8, width: 32, height: 32 }} />
+            <Button type={showSkillPanel ? "primary" : "text"} size="small" icon={<ToolOutlined />} onClick={() => setShowSkillPanel(!showSkillPanel)} className="ai-chat-tool" />
           </Tooltip>
           <Tooltip title="新对话">
-            <Button size="small" icon={<ThunderboltOutlined />} onClick={newConversation} data-testid="new-conversation-button" style={{ borderRadius: 8, width: 32, height: 32 }} />
+            <Button size="small" icon={<ThunderboltOutlined />} onClick={newConversation} data-testid="new-conversation-button" className="ai-chat-tool" />
           </Tooltip>
           <Popconfirm title="确认清空当前会话？" description="清空后不可恢复。" okText="清空" cancelText="取消" okButtonProps={{ danger: true }} onConfirm={() => { void clearChat(); }}>
-            <Button size="small" icon={<ClearOutlined />} danger style={{ borderRadius: 8, width: 32, height: 32 }} />
+            <Button size="small" icon={<ClearOutlined />} danger className="ai-chat-tool" />
           </Popconfirm>
         </Space>
       }
     >
-      <div style={{ display: "flex", gap: 16, height: isFullscreen ? "calc(100vh - 180px)" : "calc(100vh - 280px)", minHeight: 480 }}>
+      <div className={`ai-chat-grid${collapsed ? " is-collapsed" : ""}`}>
         {/* Left: Session Sidebar */}
+        {!collapsed && (
         <SessionSidebar
           sessions={sessions}
           activeSessionId={conversationId}
@@ -604,10 +619,12 @@ export default function AIChat({ agentId = "default", onExecuteSkill }: AIChatPr
           onDeleteSession={deleteSession}
           onToggleCollapse={() => setHistoryCollapsed(prev => !prev)}
         />
+        )}
 
         {/* Middle: Chat area */}
-        <div style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0 }}>
-          <div style={{ flex: 1, overflow: "auto", padding: "6px", background: "transparent", borderRadius: 4, marginBottom: 10 }}>
+        <div className="ai-chat-main">
+          {!collapsed && (
+          <div className="ai-chat-scroll">
             {messages.length === 0 ? (
               <ChatEmptyState exampleCards={exampleCards} onExampleClick={handleExampleClick} />
             ) : (
@@ -615,9 +632,10 @@ export default function AIChat({ agentId = "default", onExecuteSkill }: AIChatPr
             )}
             <div ref={messagesEndRef} />
           </div>
+          )}
 
           {/* Input area */}
-          <div style={{ position: "relative", flexShrink: 0 }}>
+          <div className="ai-chat-inputwrap">
             <AutocompleteDropdown
               visible={showAutocomplete}
               type={autocompleteType}
@@ -627,7 +645,7 @@ export default function AIChat({ agentId = "default", onExecuteSkill }: AIChatPr
               onSelect={selectAutocompleteItem}
               onMouseEnter={setSelectedIndex}
             />
-            <div style={{ display: "flex", gap: 10, alignItems: "stretch" }}>
+            <div className="ai-chat-inputrow">
               <TextArea
                 ref={textareaRef}
                 value={input}
@@ -635,7 +653,7 @@ export default function AIChat({ agentId = "default", onExecuteSkill }: AIChatPr
                 onKeyDown={handleKeyDown}
                 placeholder="输入消息... 使用 / 查看命令"
                 rows={2}
-                style={{ flex: 1, resize: "none", borderRadius: 6, border: "1px solid #d1d5db", background: "#ffffff", padding: "10px 14px", fontSize: 14, lineHeight: 1.5 }}
+                className="ai-chat-textarea"
               />
               <Button
                 type="default"
@@ -643,27 +661,23 @@ export default function AIChat({ agentId = "default", onExecuteSkill }: AIChatPr
                 onClick={handleSend}
                 loading={loading}
                 disabled={!input.trim()}
-                style={{ height: "auto", minWidth: 56, fontSize: 13, borderRadius: 6, background: "#ffffff", border: "1px solid #22c55e", color: "#22c55e" }}
+                className="ai-chat-send"
               >
                 发送
               </Button>
             </div>
-            <div style={{ marginTop: 8, fontSize: 11 }}>
-              <Text style={{ color: "#9ca3af" }}>可用命令:{" "}
-                <code style={{ padding: "1px 4px", borderRadius: 4, background: "#f3f4f6", color: "#374151", fontSize: 10 }}>/skill</code>{" "}
-                <code style={{ padding: "1px 4px", borderRadius: 4, background: "#f3f4f6", color: "#374151", fontSize: 10 }}>/help</code>{" "}
-                <code style={{ padding: "1px 4px", borderRadius: 4, background: "#f3f4f6", color: "#374151", fontSize: 10 }}>/clear</code>{" "}
-                <code style={{ padding: "1px 4px", borderRadius: 4, background: "#f3f4f6", color: "#374151", fontSize: 10 }}>/settings</code>
-              </Text>
+            <div className="ai-chat-hints">
+              <span className="ai-chat-hints-label">可用命令</span>
+              <code>/skill</code><code>/help</code><code>/clear</code><code>/settings</code>
             </div>
           </div>
         </div>
 
         {/* Right: Skill panel */}
-        {showSkillPanel && (
-          <div style={{ width: 260, borderLeft: "1px solid #e5e7eb", paddingLeft: 16, overflow: "auto", flexShrink: 0 }}>
-            <div style={{ marginBottom: 12, fontSize: 11, fontWeight: 600, color: "#6b7280", letterSpacing: "0.3px", textTransform: "uppercase", display: "flex", alignItems: "center", gap: 6, padding: "8px 12px", background: "#f9fafb", borderRadius: 4, border: "1px solid #e5e7eb" }}>
-              <ToolOutlined style={{ fontSize: 14, color: "#6b7280" }} /> 技能
+        {!collapsed && showSkillPanel && (
+          <div className="ai-chat-skills">
+            <div className="ai-chat-skills-head">
+              <ToolOutlined /> 技能
             </div>
             <SkillList onSkillClick={handleSkillSelect} showDisabled={false} />
           </div>

@@ -1,11 +1,15 @@
 """
 Typo Master Agent Runtime
 
-Bridges product-facing backend APIs with LangGraph-based CoordinatorAgent and
-LLM-backed chat support.
+Bridges product-facing backend APIs to TypoMasterAgent — the Claude Agent SDK
+drives the conversation loop, while the deterministic typo workflow runs on
+LangGraph state graphs (`src/agents/typo_workflow_graph.py`). Skills, workflows
+and MCP servers are capabilities the agent calls as tools; `CoordinatorAgent`
+remains only as a backwards-compatible alias.
 """
 
 import asyncio
+import contextvars
 import json
 import os
 import re
@@ -14,14 +18,26 @@ from pathlib import Path
 from urllib import request as urlrequest
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pymysql
 from pymysql.cursors import DictCursor
 
-from src.agents.coordinator_agent import CoordinatorAgent
+from src.agents.typo_master_agent import (
+    AgentProviderConfig,
+    TypoMasterAgent,
+    TypoPipeline,
+)
+from src.agent_framework.agent_tools import build_handlers, wrap_as_sdk_tools
 from src.agent_framework.logger import get_logger
 from src.agent_framework.llm_client import OpenAICompatibleResponsesClient
+from src.agent_framework.llm_credentials import (
+    LLMCredential,
+    LLMCredentialError,
+    PlatformLLMConfig,
+    fingerprint as _llm_key_fingerprint,
+    resolve as resolve_llm_credential,
+)
 from src.agent_framework.permissions import (
     normalize_permissions,
     set_current_permissions,
@@ -42,6 +58,96 @@ except ImportError:
     MultiServerMCPClient = None  # type: ignore
 
 logger = get_logger(__name__)
+
+# Request-scoped settings for tools invoked by the Claude SDK.  The SDK owns
+# the agent loop, so it cannot be given arbitrary Python arguments alongside a
+# chat request; a ContextVar keeps credentials/config isolated per async task
+# without putting secrets into the model's tool input.
+_request_llm_config: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar(
+    "request_llm_config", default=None
+)
+
+# Per-request GitHub token of the logged-in user. Tools invoked inside the SDK
+# loop resolve it so PR actions run as that user, not a shared server token.
+_request_github_token: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "request_github_token", default=None
+)
+
+# The credential resolved for the current request, so tools invoked inside the
+# loop reuse the same endpoint/key instead of rebuilding from server config.
+_request_llm_credential: contextvars.ContextVar[Optional[LLMCredential]] = (
+    contextvars.ContextVar("request_llm_credential", default=None)
+)
+
+
+def _meter_usage(
+    credential: LLMCredential,
+    usage_event: Dict[str, Any],
+    usage_sink: Optional[Callable[[Dict[str, Any], "LLMCredential", str], None]],
+    conversation_id: str,
+) -> Optional[Dict[str, Any]]:
+    """Turn a ``usage`` event into a billable record when the platform paid.
+
+    BYOK requests are never metered: the user paid their own provider and the
+    platform has no standing to charge for them. Platform requests are priced
+    from the configured price book (absent prices fall back to the SDK's own
+    ``total_cost_usd``), and handed to ``usage_sink`` exactly once.
+    """
+    if not credential.is_platform:
+        return {"billing": {"source": credential.source, "metered": False}}
+
+    platform = PlatformLLMConfig.from_env()
+    input_tokens = int(usage_event.get("input_tokens") or 0)
+    output_tokens = int(usage_event.get("output_tokens") or 0)
+    price = platform.pricing.get(credential.model)
+    amount_usd: Optional[float] = None
+    if price:
+        amount_usd = round(
+            input_tokens / 1_000_000 * price.get("input_per_million", 0.0)
+            + output_tokens / 1_000_000 * price.get("output_per_million", 0.0),
+            8,
+        )
+    elif isinstance(usage_event.get("total_cost_usd"), (int, float)):
+        amount_usd = float(usage_event["total_cost_usd"])
+
+    record = {
+        "user_id": credential.user_id,
+        "model": credential.model,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": input_tokens + output_tokens,
+        "amount_usd": amount_usd,
+        "conversation_id": conversation_id,
+        "key_fingerprint": credential.key_fingerprint,
+        "platform_funded": True,
+    }
+    logger.info(
+        "platform LLM usage model=%s tokens_in=%s tokens_out=%s amount_usd=%s conversation=%s",
+        credential.model,
+        input_tokens,
+        output_tokens,
+        amount_usd,
+        conversation_id or "-",
+    )
+    if usage_sink is not None:
+        try:
+            usage_sink(record, credential, conversation_id)
+        except Exception:  # pragma: no cover - metering must not break chat
+            logger.exception("usage_sink failed; chat continues unbilled")
+    return {"billing": {"source": credential.source, "metered": True, "record": record}}
+
+
+def _settle_quota(quota_gate: Any, usage_event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Settle the allowance to the request's real token total. Never raises:
+    a ledger hiccup must not break a reply the user already received."""
+    try:
+        total = int(usage_event.get("input_tokens") or 0) + int(
+            usage_event.get("output_tokens") or 0
+        )
+        return quota_gate.settle(total)
+    except Exception:  # pragma: no cover - metering is best effort
+        logger.exception("llm quota settle failed; reply already served")
+        return None
 
 
 def _load_config() -> Dict[str, Any]:
@@ -85,6 +191,11 @@ class WorkflowRunRequest:
     days: int = 30
     min_stars: int = 100
     limit: int = 5
+    github_token: Optional[str] = None
+    work_item_type: Optional[str] = None
+    work_item_number: Optional[int] = None
+    action: str = "analyze"
+    llm_config: Optional[Dict[str, Any]] = None
 
 
 class TypeAgentRuntime:
@@ -93,7 +204,7 @@ class TypeAgentRuntime:
     """
 
     def __init__(self):
-        self._coordinator: Optional[CoordinatorAgent] = None
+        self._agent: Optional[TypoMasterAgent] = None
         self._config_file: Optional[Path] = None
         # Load config and initialize LLM client with config file support
         logger.info(f"Initializing TypeAgentRuntime from cwd: {os.getcwd()}")
@@ -107,56 +218,47 @@ class TypeAgentRuntime:
         else:
             logger.warning("LLM client not enabled - chat will use fallback responses")
         self._lock = asyncio.Lock()
+        self._workflow_lock = asyncio.Lock()
         self._registry_lock = asyncio.Lock()
         self._registry = RuntimeRegistry()
 
-        # Claude Agent SDK runtime — drives chat via an agentic tool-use loop
-        # when agent.provider=claude_sdk. Falls back to legacy llm_client chat.
-        from src.agent_framework.claude_sdk_runtime import ClaudeSdkConfig, ClaudeSdkRuntime
-
-        self._claude_sdk_config = ClaudeSdkConfig.from_config(self._config)
-        self._claude_sdk = ClaudeSdkRuntime(self._claude_sdk_config)
-        # Tool registration is deferred to initialize(), once `self` is ready.
-        if self._claude_sdk.is_enabled():
-            logger.info(f"Claude SDK runtime enabled with model: {self._claude_sdk_config.model}")
-        else:
-            logger.info("Claude SDK runtime disabled; chat will use legacy llm_client")
+        # TypoMasterAgent owns the agentic loop. The provider switch only
+        # decides whether chat is SDK-driven (agentic) or one-shot LLM
+        # (legacy); workflows always run through the agent's pipeline.
+        self._provider_config = AgentProviderConfig.from_config(self._config)
+        logger.info(f"TypoMasterAgent loop: {self._provider_config.provider}")
 
     async def initialize(self) -> None:
         async with self._lock:
-            if self._coordinator is not None:
+            if self._agent is not None:
                 return
 
-            self._coordinator = CoordinatorAgent(
+            self._agent = TypoMasterAgent(
                 github_token=os.getenv("GITHUB_TOKEN"),
                 work_dir=os.getenv("AGENT_WORK_DIR", "./work"),
                 llm_client=self._llm_client,
+                provider_config=self._provider_config,
             )
-            await self._coordinator.initialize()
+            # The agent gets this runtime as its tool façade; no import cycle
+            # because the agent module never imports app.agent.runtime.
+            self._agent.set_tool_runtime(self)
+            await self._agent.initialize()
             self._registry.ensure_builtin_skills()
             self._registry.save()
-
-            # Register domain tools onto the Claude SDK runtime (self is the TypeAgentRuntime).
-            if self._claude_sdk.is_enabled():
-                from src.agent_framework.agent_tools import register_all
-
-                register_all(self._claude_sdk, self)
-                logger.info("Registered %d tools onto Claude SDK runtime", len(self._claude_sdk._tools))
-
-            logger.info("TypeAgentRuntime initialized")
+            logger.info("TypeAgentRuntime initialized with TypoMasterAgent")
 
     async def shutdown(self) -> None:
         async with self._lock:
-            if self._coordinator is None:
+            if self._agent is None:
                 return
-            await self._coordinator.stop()
-            self._coordinator = None
+            await self._agent.stop()
+            self._agent = None
             logger.info("TypeAgentRuntime shutdown complete")
 
     async def get_capabilities(self) -> Dict[str, Any]:
-        if not self._coordinator:
+        if not self._agent:
             return {"success": False, "error": "Agent runtime is not initialized"}
-        caps = await self._coordinator.process_task({"type": "get_capabilities"})
+        caps = self._agent.get_capabilities()
         if not isinstance(caps, dict):
             return {"success": False, "error": "invalid capabilities payload"}
 
@@ -177,11 +279,35 @@ class TypeAgentRuntime:
         if isinstance(features, dict):
             features["mcp_tool_execution"] = True
             features["sql_execution"] = True
+            features["goal_planning"] = True
         return caps
 
     async def run_workflow(self, req: WorkflowRunRequest) -> Dict[str, Any]:
-        if not self._coordinator:
+        if not self._agent:
             return {"success": False, "error": "Agent runtime is not initialized"}
+
+        if req.work_item_type in {"issue", "pull_request"}:
+            if not req.owner or not req.repo or not req.work_item_number:
+                return {"success": False, "error": "owner, repo, and work item number are required"}
+            from src.web3_typo_hunter.core import GitHubClient
+            from src.web3_typo_hunter.core.goal_executor import GoalWorkItemExecutor
+
+            # This dedicated path is deliberately separate from the typo
+            # coordinator workflow, so an Issue/PR can never trigger a repo scan.
+            github = GitHubClient(token=req.github_token or os.getenv("GITHUB_TOKEN"))
+            llm_client = (
+                OpenAICompatibleResponsesClient.from_request_config(req.llm_config)
+                if isinstance(req.llm_config, dict) else self._llm_client
+            )
+            async with self._workflow_lock:
+                return await GoalWorkItemExecutor(github, llm_client).execute(
+                    owner=req.owner,
+                    repo=req.repo,
+                    work_item_type=req.work_item_type,
+                    work_item_number=req.work_item_number,
+                    action=req.action,
+                    create_pr=req.create_pr,
+                )
 
         task: Dict[str, Any] = {
             "type": "run_workflow",
@@ -193,7 +319,57 @@ class TypeAgentRuntime:
             "owner": req.owner,
             "repo": req.repo,
         }
-        return await self._coordinator.process_task(task)
+        # Preserve the established task shape unless a request supplied a
+        # credential explicitly. The token is also applied to the coordinator
+        # for the duration of this request below.
+        if req.github_token is not None:
+            task["github_token"] = req.github_token
+        async with self._workflow_lock:
+            request_token = req.github_token or os.getenv("GITHUB_TOKEN")
+            agent_token = getattr(self._agent, "github_token", None)
+            can_swap_token = hasattr(self._agent.pipeline, "set_github_token")
+            if can_swap_token:
+                self._agent.pipeline.set_github_token(request_token)
+            try:
+                return await self._agent.process_task(task)
+            finally:
+                if can_swap_token:
+                    self._agent.pipeline.set_github_token(agent_token)
+
+    async def plan_github_goal(
+        self, goal: str, limit: int = 5, min_stars: int = 0,
+        github_token: Optional[str] = None,
+        llm_config: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Plan a goal across GitHub without mutating repositories."""
+        normalized_goal = (goal or "").strip()
+        if not normalized_goal:
+            return {"success": False, "mode": "goal_planning", "error": "goal is required"}
+        if not is_permission_allowed("github_read", self._get_permissions_dict()):
+            return {
+                "success": False,
+                "mode": "goal_planning",
+                "error": get_permission_denial_message("github_read"),
+            }
+
+        from src.web3_typo_hunter.core import GoalPlanner, GitHubClient
+
+        effective_llm_config = (
+            llm_config if isinstance(llm_config, dict) else _request_llm_config.get()
+        )
+        llm_client = (
+            OpenAICompatibleResponsesClient.from_request_config(effective_llm_config)
+            if isinstance(effective_llm_config, dict) else None
+        )
+        planner = GoalPlanner(
+            GitHubClient(token=github_token or os.getenv("GITHUB_TOKEN")),
+            llm_client=llm_client,
+        )
+        try:
+            return await asyncio.to_thread(planner.plan, normalized_goal, limit, min_stars)
+        except Exception as exc:
+            logger.exception("Goal planning failed")
+            return {"success": False, "mode": "goal_planning", "error": str(exc)}
 
     async def list_skills(self) -> List[Dict[str, Any]]:
         return self._registry.list_skills()
@@ -420,6 +596,7 @@ class TypeAgentRuntime:
             "open_auto_triage",
             "open_create_issue",
             "open_release_note_builder",
+            "plan_github_goal",
         }
         web3_skills = {
             "web3_search_opportunities",
@@ -429,6 +606,11 @@ class TypeAgentRuntime:
             "web3_translate_pr",
             "web3_find_issues",
             "web3_batch_farm",
+            "web3_autopilot",
+            "repo_memory_block",
+            "repo_memory_unblock",
+            "repo_memory_status",
+            "pr_quality_check",
         }
         secret_skills = {"scan_security_secrets", "open_secret_guard"}
         insecure_pattern_skills = {"open_insecure_pattern_scan"}
@@ -438,6 +620,17 @@ class TypeAgentRuntime:
         webhook_skills = {"webhook_notify"}
 
         try:
+            if normalized_name == "plan_github_goal":
+                arguments = {
+                    "goal": str(normalized_params.get("goal", "")),
+                    "limit": int(normalized_params.get("limit", 5)),
+                    "min_stars": int(normalized_params.get("min_stars", 0)),
+                }
+                if isinstance(normalized_params.get("llm_config"), dict):
+                    arguments["llm_config"] = normalized_params["llm_config"]
+                return await self.plan_github_goal(
+                    **arguments,
+                )
             if normalized_name in workflow_skills:
                 return await self._execute_workflow_skill(normalized_name, normalized_params)
             if normalized_name in web3_skills:
@@ -736,8 +929,84 @@ class TypeAgentRuntime:
     async def _execute_web3_skill(self, skill_name: str, params: Dict[str, Any]) -> Dict[str, Any]:
         """Execute Web3 蹭 PR skills, all backed by the shared core 底座."""
         from src.web3_typo_hunter.core import ContributionOrchestrator, GitHubClient
+        from src.web3_typo_hunter.core.github_client import resolve_github_token
 
-        github_token = os.getenv("GITHUB_TOKEN")
+        if skill_name == "web3_autopilot":
+            # 优先用调用方（已登录用户）传入的 token，其次才回退到本机配置。
+            autopilot_token = str(params.get("github_token") or "").strip() or resolve_github_token(None)
+            if not autopilot_token:
+                return {"success": False, "mode": "web3_skill", "error": "missing github token"}
+            orch = ContributionOrchestrator(github_client=GitHubClient(token=autopilot_token))
+            res = await asyncio.get_event_loop().run_in_executor(
+                None,
+                lambda: orch.run_autopilot(
+                    days=int(params.get("days", 30)),
+                    min_stars=int(params.get("min_stars", 50)),
+                    search_limit=int(params.get("search_limit", params.get("limit", 10))),
+                    max_prs=int(params.get("max_prs", 1)),
+                    create_pr=bool(params.get("create_pr", True)),
+                    min_score=float(params.get("min_score", 0)),
+                    topics=params.get("topics"),
+                    query=params.get("query"),
+                    languages=params.get("languages"),
+                    kinds=params.get("kinds"),
+                    llm_client=getattr(self, "_llm_client", None),
+                ),
+            )
+            return {
+                "success": bool(res.get("success")),
+                "mode": "web3_skill",
+                "message": (
+                    f"Autopilot created {res.get('prs_created', 0)} PR(s)"
+                    if res.get("prs_created")
+                    else f"Autopilot scanned {res.get('attempted', 0)} repo(s), no PR created"
+                ),
+                "result": res,
+            }
+
+        if skill_name == "pr_quality_check":
+            from src.web3_typo_hunter.core.pr_quality import check_candidate
+
+            verdict = check_candidate(
+                kind=str(params.get("kind", "typo")),
+                repo=str(params.get("repo", "")),
+                path=str(params.get("path", "")),
+                typos_fixed=int(params.get("typos_fixed", 0) or 0),
+                files_changed=int(params.get("files_changed", 1) or 1),
+                stars=params.get("stars"),
+                title=str(params.get("title", "")),
+                body=str(params.get("body", "")),
+            )
+            return {"success": True, "mode": "web3_skill", "result": verdict.as_dict()}
+
+        if skill_name.startswith("repo_memory_"):
+            from src.web3_typo_hunter.core.repo_blocklist import (
+                block, list_blocks, unblock,
+            )
+            from src.web3_typo_hunter.core.repo_progress import repo_progress
+
+            if skill_name == "repo_memory_block":
+                try:
+                    entry = block(
+                        str(params.get("target", "")),
+                        reason=params.get("reason"),
+                        days=params.get("days"),
+                    )
+                except ValueError as exc:
+                    return {"success": False, "mode": "web3_skill", "error": str(exc)}
+                return {"success": True, "mode": "web3_skill", "result": {"blocked": entry}}
+            if skill_name == "repo_memory_unblock":
+                removed = unblock(str(params.get("target", "")))
+                return {"success": True, "mode": "web3_skill", "result": {"removed": removed}}
+            # repo_memory_status
+            owner, repo_name = params.get("owner"), params.get("repo")
+            payload: Dict[str, Any] = {"blocklist": list_blocks()}
+            if owner and repo_name:
+                payload["progress"] = repo_progress(f"{owner}/{repo_name}")
+            return {"success": True, "mode": "web3_skill", "result": payload}
+
+        # 已登录用户传入的 token 优先；没有才回退到服务器配置。
+        github_token = str(params.get("github_token") or "").strip() or resolve_github_token(os.getenv("GITHUB_TOKEN"))
         client = GitHubClient(token=github_token)
         orch = ContributionOrchestrator(github_client=client)
 
@@ -784,7 +1053,10 @@ class TypeAgentRuntime:
                     return {"success": False, "mode": "web3_skill", "error": "owner and repo are required"}
                 create_pr = bool(params.get("create_pr", False))
                 res = await asyncio.get_event_loop().run_in_executor(
-                    None, lambda: orch.contribute_typo_pr(owner, repo, create_pr=create_pr)
+                    None,
+                    lambda: orch.contribute_typo_pr(
+                        owner, repo, create_pr=create_pr, llm_client=getattr(self, "_llm_client", None)
+                    ),
                 )
                 return {
                     "success": res.get("success", False),
@@ -799,7 +1071,10 @@ class TypeAgentRuntime:
                     return {"success": False, "mode": "web3_skill", "error": "owner and repo are required"}
                 create_pr = bool(params.get("create_pr", True))
                 res = await asyncio.get_event_loop().run_in_executor(
-                    None, lambda: orch.contribute_typo_pr(owner, repo, create_pr=create_pr)
+                    None,
+                    lambda: orch.contribute_typo_pr(
+                        owner, repo, create_pr=create_pr, llm_client=getattr(self, "_llm_client", None)
+                    ),
                 )
                 return {
                     "success": res.get("success", False),
@@ -815,7 +1090,11 @@ class TypeAgentRuntime:
                 target_lang = str(params.get("target_lang", "zh"))
                 create_pr = bool(params.get("create_pr", True))
                 res = await asyncio.get_event_loop().run_in_executor(
-                    None, lambda: orch.contribute_translation_pr(owner, repo, target_lang=target_lang, create_pr=create_pr)
+                    None,
+                    lambda: orch.contribute_translation_pr(
+                        owner, repo, target_lang=target_lang, create_pr=create_pr,
+                        llm_client=getattr(self, "_llm_client", None),
+                    ),
                 )
                 return {
                     "success": res.get("success", False),
@@ -1325,9 +1604,29 @@ class TypeAgentRuntime:
             command = str(server.get("command") or "").strip()
             if not command:
                 raise ValueError("stdio transport requires command")
-            config["command"] = command
             args = server.get("args")
-            config["args"] = args if isinstance(args, list) else []
+            args = args if isinstance(args, list) else []
+            # MCP stdio servers run arbitrary commands (often `npx -y pkg`) that
+            # the MCP client spawns itself, so a preexec hook cannot reach them.
+            # Wrap the whole command in bubblewrap instead: it runs as nobody
+            # with only the project working directory visible.
+            from src.agent_framework.sandbox import (
+                mcp_stdio_policy,
+                sandbox_wrap_argv,
+            )
+
+            work_dir = os.getenv("AGENT_WORK_DIR", "./work")
+            if not os.path.isabs(work_dir):
+                work_dir = str(Path(work_dir).resolve())
+            wrapped = sandbox_wrap_argv(
+                [command, *args],
+                policy=mcp_stdio_policy(
+                    cwd=work_dir,
+                    allow_network=bool(server.get("network", True)),
+                ),
+            )
+            config["command"] = wrapped[0]
+            config["args"] = wrapped[1:]
             env = server.get("env")
             if isinstance(env, dict) and env:
                 config["env"] = env
@@ -1335,6 +1634,14 @@ class TypeAgentRuntime:
             url = str(server.get("url") or "").strip()
             if not url:
                 raise ValueError(f"{transport} transport requires url")
+            # Egress guard: an MCP HTTP/SSE endpoint must be a public host, never
+            # an internal service or metadata endpoint.
+            try:
+                from src.agent_framework.net_guard import EgressError, validate_outbound_url
+
+                validate_outbound_url(url)
+            except EgressError as exc:
+                raise ValueError(f"MCP url blocked by egress policy: {exc}") from exc
             config["url"] = url
             headers = server.get("headers")
             if isinstance(headers, dict) and headers:
@@ -1361,216 +1668,167 @@ class TypeAgentRuntime:
         message: str,
         conversation_history: List[Dict[str, str]],
         conversation_id: str = "",
+        llm_config: Optional[Dict[str, Any]] = None,
+        github_token: Optional[str] = None,
+        llm_user_id: Optional[str] = None,
+        usage_sink: Optional[Callable[[Dict[str, Any], "LLMCredential", str], None]] = None,
+        allow_platform_llm: bool = True,
+        quota_storage: Optional[Any] = None,
     ):
         """
-        Streaming chat via Claude Agent SDK. Yields canonical event dicts
-        (see src/agent_framework/streaming.py). Falls back to legacy chat()
-        events when SDK is disabled — yielding one message event with the
-        legacy reply — so callers can always consume a uniform stream.
+        Streaming chat: delegates to TypoMasterAgent.chat_stream.
+
+        Yields canonical events (text_delta | tool_use | tool_result | message
+        | usage | error | warning). Tool calls are executed by the agent's SDK
+        loop; the request-scoped llm_config stays in a ContextVar so tools
+        invoked inside the loop (plan_github_goal, execute_skill, ...) resolve
+        it without the model ever seeing a credential.
+
+        The credential for *this request* is resolved once, here:
+          * a complete user llm_config → BYOK (never metered);
+          * otherwise the platform gateway, for a logged-in user only, and the
+            terminal ``usage`` event is handed to ``usage_sink`` so the platform
+            can bill it. Anonymous callers with no key are refused rather than
+            silently spending the platform's money.
         """
         normalized = (message or "").strip()
         if not normalized:
             yield {"type": "error", "message": "message is empty"}
             return
 
-        if not self._claude_sdk.is_enabled():
-            # Uniform fallback: wrap legacy one-shot reply as a single message event.
-            result = await self.chat(normalized, conversation_history, conversation_id=conversation_id)
-            if result.get("success"):
-                yield {"type": "message", "text": result.get("reply", "")}
-                if result.get("warning"):
-                    yield {"type": "warning", "message": result["warning"]}
-            else:
-                yield {"type": "error", "message": result.get("error", "chat failed")}
+        if not self._agent:
+            yield {"type": "error", "message": "agent runtime is not initialized"}
             return
 
-        # Record user message to memory (best-effort).
-        if self._coordinator and conversation_id:
-            try:
-                await self._coordinator.add_to_conversation(
-                    role="user", content=normalized, conversation_id=conversation_id
-                )
-            except Exception as exc:  # pragma: no cover - memory is best-effort
-                logger.warning(f"Failed to record user message: {exc}")
+        # Keep the single-shot /run command working for legacy providers.
+        if self._provider_config.provider != "agentic" and normalized.startswith("/run "):
+            result = await self._handle_run_command(normalized)
+            if result.get("success"):
+                yield {"type": "message", "text": result.get("reply", "")}
+            else:
+                yield {"type": "error", "message": result.get("error", "run failed")}
+            return
 
-        system_prompt = (
-            "You are Typo Master Agent, an autonomous coding assistant for finding "
-            "and fixing typos in GitHub repositories and contributing to open-source "
-            "projects. You have tools to run typo workflows, execute registered skills, "
-            "list capabilities, and call MCP servers. Prefer calling tools over "
-            "narrating. Be concise. When the user names a repo, run the typo workflow "
-            "rather than describing how to."
+        try:
+            credential = resolve_llm_credential(
+                llm_config,
+                user_id=llm_user_id,
+                require_user=allow_platform_llm,
+            )
+        except LLMCredentialError as exc:
+            yield {"type": "error", "message": str(exc), "code": "llm_credential"}
+            return
+
+        # Free-token allowance: a platform-funded request must be admitted by
+        # the ledger before any money is spent, and its real usage settled after.
+        # A bring-your-own-key request pays the user's own provider and never
+        # touches the ledger.
+        quota_gate = None
+        if quota_storage is not None:
+            from app.backend.llm_quota import build_gate
+
+            quota_gate = build_gate(credential, quota_storage, llm_user_id)
+        if quota_gate is not None and not quota_gate.reserve():
+            try:
+                snap = quota_gate.snapshot()
+            except Exception:  # pragma: no cover - never block the refusal
+                snap = None
+            from app.backend.llm_quota import refusal_message
+
+            yield {
+                "type": "error",
+                "code": "llm_quota",
+                "message": refusal_message(snap),
+                "quota": snap,
+            }
+            return
+
+        config_token = _request_llm_config.set(
+            llm_config if isinstance(llm_config, dict) else None
         )
-
-        final_text_parts: List[str] = []
-        async for event in self._claude_sdk.query_stream(
-            message=normalized,
-            history=conversation_history,
-            system_prompt=system_prompt,
-        ):
-            yield event
-            if event.get("type") == "message":
-                final_text_parts.append(event.get("text", ""))
-
-        # Record assistant reply to memory (best-effort).
-        if self._coordinator and conversation_id and final_text_parts:
-            try:
-                await self._coordinator.add_to_conversation(
-                    role="assistant", content="".join(final_text_parts), conversation_id=conversation_id
-                )
-            except Exception as exc:  # pragma: no cover
-                logger.warning(f"Failed to record assistant message: {exc}")
+        request_github = _request_github_token.set(github_token or None)
+        request_credential = _request_llm_credential.set(credential)
+        try:
+            async for event in self._agent.chat_stream(
+                normalized,
+                conversation_history,
+                conversation_id=conversation_id,
+                llm_credential=credential,
+            ):
+                if event.get("type") == "usage":
+                    metering = _meter_usage(
+                        credential, event, usage_sink, conversation_id
+                    )
+                    if metering:
+                        event = {**event, **metering}
+                    if quota_gate is not None:
+                        event = {**event, "quota": _settle_quota(quota_gate, event)}
+                yield event
+        finally:
+            _request_llm_credential.reset(request_credential)
+            _request_github_token.reset(request_github)
+            _request_llm_config.reset(config_token)
 
     async def chat(
         self,
         message: str,
         conversation_history: List[Dict[str, str]],
         conversation_id: str = "",
+        llm_config: Optional[Dict[str, Any]] = None,
+        github_token: Optional[str] = None,
+        llm_user_id: Optional[str] = None,
+        usage_sink: Optional[Callable[[Dict[str, Any], "LLMCredential", str], None]] = None,
+        quota_storage: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """
-        Chat endpoint support with memory integration.
-
-        Supports both:
-        - natural language responses (LLM mode)
-        - lightweight autonomous actions via slash command:
-          /run owner/repo
+        Non-streaming chat: aggregate the agent stream into the legacy JSON
+        contract. ``legacy`` providers return their one-shot LLM reply.
         """
         normalized = (message or "").strip()
         if not normalized:
             return {"success": False, "error": "message is empty"}
 
-        # SDK 模式：把流式聚合为一次返回，保持旧 JSON 契约不变。
-        if self._claude_sdk.is_enabled():
-            parts: List[str] = []
-            async for event in self.chat_stream(normalized, conversation_history, conversation_id=conversation_id):
-                if event.get("type") == "message":
-                    parts.append(event.get("text", ""))
-                elif event.get("type") == "error":
-                    return {"success": False, "error": event.get("message", "chat failed")}
-            reply = "".join(parts).strip()
-            return {"success": True, "mode": "claude_sdk", "reply": reply, "model": self._claude_sdk_config.model}
+        if not self._agent:
+            return {"success": False, "error": "agent runtime is not initialized"}
 
-        # Record conversation to memory
-        if self._coordinator and conversation_id:
-            await self._coordinator.add_to_conversation(
-                role="user", content=normalized, conversation_id=conversation_id
-            )
+        if self._provider_config.provider != "agentic" and normalized.startswith("/run "):
+            return await self._handle_run_command(normalized)
 
-        if normalized.startswith("/run "):
-            result = await self._handle_run_command(normalized)
-            # Record response
-            if self._coordinator and conversation_id:
-                await self._coordinator.add_to_conversation(
-                    role="assistant", content=result.get("reply", ""), conversation_id=conversation_id
-                )
-            return result
-
-        # Build context from memory
-        memory_context = ""
-        if self._coordinator and self._coordinator.config.enable_memory:
-            try:
-                memory_context = await self._coordinator.build_llm_context(normalized)
-            except Exception as e:
-                logger.warning(f"Failed to build memory context: {e}")
-
-        if not self._llm_client.is_enabled:
-            fallback = self._rule_based_chat_fallback(normalized)
-            # Record response
-            if self._coordinator and conversation_id:
-                await self._coordinator.add_to_conversation(
-                    role="assistant", content=fallback, conversation_id=conversation_id
-                )
-            return {
-                "success": True,
-                "mode": "fallback",
-                "reply": fallback,
-            }
-
-        system_prompt = (
-            "You are Typo Master Agent assistant. Help users operate typo-fix agent workflows. "
-            "Be concise, practical, and execution-oriented."
-        )
-
-        # Include memory context if available
-        history_text = self._history_to_text(conversation_history)
-        context_section = f"\n\n### Relevant Context from Memory:\n{memory_context}\n" if memory_context else ""
-
-        user_prompt = (
-            f"Conversation history:\n{history_text}\n"
-            f"{context_section}\n"
-            f"User message:\n{normalized}\n\n"
-            "Respond with practical next actions. If the user asks to run workflow, "
-            "suggest using /run owner/repo command."
-        )
-
-        permissions = get_current_permissions()
-        if not is_permission_allowed("llm_request", permissions):
-            fallback = self._rule_based_chat_fallback(normalized)
-            if self._coordinator and conversation_id:
-                await self._coordinator.add_to_conversation(
-                    role="assistant", content=fallback, conversation_id=conversation_id
-                )
-            return {
-                "success": True,
-                "mode": "fallback",
-                "reply": fallback,
-                "warning": get_permission_denial_message("llm_request"),
-            }
-
-        llm_result = await asyncio.to_thread(
-            self._llm_client.generate_text,
-            system_prompt,
-            user_prompt,
-            0.2,
-        )
-        if not llm_result.get("success"):
-            fallback = self._rule_based_chat_fallback(normalized)
-            # Record response
-            if self._coordinator and conversation_id:
-                await self._coordinator.add_to_conversation(
-                    role="assistant", content=fallback, conversation_id=conversation_id
-                )
-            return {
-                "success": True,
-                "mode": "fallback",
-                "reply": fallback,
-                "warning": llm_result.get("error"),
-            }
-
-        reply = llm_result.get("text", "").strip()
-
-        # Record response
-        if self._coordinator and conversation_id:
-            await self._coordinator.add_to_conversation(
-                role="assistant", content=reply, conversation_id=conversation_id
-            )
+        parts: List[str] = []
+        async for event in self.chat_stream(
+            normalized, conversation_history, conversation_id=conversation_id,
+            llm_config=llm_config, github_token=github_token,
+            llm_user_id=llm_user_id, usage_sink=usage_sink,
+            quota_storage=quota_storage,
+        ):
+            if event.get("type") == "message":
+                parts.append(event.get("text", ""))
+            elif event.get("type") == "error":
+                return {
+                    "success": False,
+                    "error": event.get("message", "chat failed"),
+                    "code": event.get("code"),
+                }
 
         return {
             "success": True,
-            "mode": "llm",
-            "reply": reply,
-            "model": self._llm_client.config.model,
+            "mode": self._agent.provider_config.provider,
+            "reply": "".join(parts).strip(),
+            "model": self._agent.provider_config.model,
         }
 
     async def _handle_run_command(self, text: str) -> Dict[str, Any]:
-        if not self._coordinator:
+        if not self._agent:
             return {"success": False, "error": "Agent runtime is not initialized"}
 
         payload = text[len("/run "):].strip()
         if "/" not in payload:
-            return {
-                "success": False,
-                "error": "Invalid /run format, expected: /run owner/repo",
-            }
+            return {"success": False, "error": "Invalid /run format, expected: /run owner/repo"}
 
         owner, repo = payload.split("/", 1)
-        owner = owner.strip()
-        repo = repo.strip()
+        owner, repo = owner.strip(), repo.strip()
         if not owner or not repo:
-            return {
-                "success": False,
-                "error": "Invalid /run format, expected: /run owner/repo",
-            }
+            return {"success": False, "error": "Invalid /run format, expected: /run owner/repo"}
 
         permissions = get_current_permissions()
         if not is_permission_allowed("github_read", permissions):
@@ -1582,12 +1840,7 @@ class TypeAgentRuntime:
             }
 
         result = await self.run_workflow(
-            WorkflowRunRequest(
-                workflow="single_project",
-                owner=owner,
-                repo=repo,
-                create_pr=False,
-            )
+            WorkflowRunRequest(workflow="single_project", owner=owner, repo=repo, create_pr=False)
         )
         return {
             "success": True,
@@ -1595,6 +1848,90 @@ class TypeAgentRuntime:
             "reply": f"Workflow finished for {owner}/{repo}",
             "action_result": result,
         }
+
+
+    # ------------------------------------------------------------------
+    # Capability adapters for TypoMasterAgent tools
+    # ------------------------------------------------------------------
+
+    async def _pipeline(self) -> TypoPipeline:
+        """Lazily build the deterministic pipeline when only the agent is present."""
+        pipeline = getattr(self._agent, "pipeline", None)
+        return pipeline
+
+    async def run_bug_review(self, owner: Optional[str], repo: Optional[str], create_pr: bool = False) -> Dict[str, Any]:
+        """Bug review tool: delegate to the agent's deterministic bug pipeline."""
+        if not self._agent:
+            return {"success": False, "error": "agent runtime is not initialized"}
+        if not owner or not repo:
+            return {"success": False, "error": "owner and repo are required"}
+        from src.web3_typo_hunter.core.repo_blocklist import blocked_reason
+
+        block = blocked_reason(f"{owner}/{repo}")
+        if block:
+            return {"success": False, "pr_created": False, "blocked": True, "reason": block}
+        pipeline = await self._pipeline()
+        return await pipeline.run_bug_review(owner, repo, create_pr)
+
+    async def discover_repositories(self, days: int = 30, min_stars: int = 100, limit: int = 5) -> Dict[str, Any]:
+        if not self._agent:
+            return {"success": False, "error": "agent runtime is not initialized"}
+        pipeline = await self._pipeline()
+        return await pipeline.discover(days, min_stars, limit)
+
+    async def scan_repository(self, repo_path: str) -> Dict[str, Any]:
+        if not repo_path:
+            return {"success": False, "error": "repo_path is required"}
+        if not self._agent:
+            return {"success": False, "error": "agent runtime is not initialized"}
+        pipeline = await self._pipeline()
+        return await pipeline.scan_path(repo_path)
+
+    async def fix_typos(self, files: List[Dict[str, Any]]) -> Dict[str, Any]:
+        if not self._agent:
+            return {"success": False, "error": "agent runtime is not initialized"}
+        pipeline = await self._pipeline()
+        return await pipeline.fix(files)
+
+    async def create_pull_request(
+        self,
+        owner: str,
+        repo: str,
+        repo_path: str,
+        changes: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        if not self._agent:
+            return {"success": False, "error": "agent runtime is not initialized"}
+        permissions = get_current_permissions()
+        if not is_permission_allowed("pr_create", permissions):
+            return {"success": False, "error": get_permission_denial_message("pr_create")}
+        # 代表用户提 PR：用请求级用户 token 覆盖 agent 的全局 token。
+        user_token = _request_github_token.get()
+        pipeline = await self._pipeline()
+        restore = None
+        if user_token and hasattr(pipeline, "set_github_token"):
+            restore = getattr(pipeline, "github_token", None)
+            try:
+                pipeline.set_github_token(user_token)
+            except Exception:  # pragma: no cover - token swap is best effort
+                restore = None
+        try:
+            return await pipeline.create_pr(owner, repo, repo_path, changes)
+        finally:
+            if restore is not None or (user_token and hasattr(pipeline, "set_github_token")):
+                try:
+                    pipeline.set_github_token(restore)
+                except Exception:  # pragma: no cover
+                    pass
+
+    def _get_permissions_dict(self) -> Dict[str, Any]:
+        """get_current_permissions() for the real runtime (mocked in unit tests)."""
+        try:
+            from src.agent_framework import permissions as permissions_module
+
+            return permissions_module.get_current_permissions()
+        except Exception:
+            return {}
 
     @staticmethod
     def _history_to_text(history: List[Dict[str, str]]) -> str:
@@ -1613,7 +1950,7 @@ class TypeAgentRuntime:
         if "capab" in msg or "能力" in msg:
             return "Use the capabilities endpoint to inspect current agent features."
         if "run" in msg or "执行" in msg or "扫描" in msg:
-            return "You can run a workflow with slash command: /run owner/repo"
+            return "You can run a workflow with /run owner/repo, or describe your goal so I can first find candidate repositories and issues."
         return "LLM is not configured. Set OPENAI_API_KEY/OPENAI_BASE_URL/OPENAI_MODEL for full chat."
 
 

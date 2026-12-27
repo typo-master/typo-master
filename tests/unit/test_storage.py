@@ -240,3 +240,57 @@ class TestMySQLStorage:
         assert MySQLStorage._load_json(None) is None
         assert MySQLStorage._load_json('{"key": "value"}') == {"key": "value"}
         assert MySQLStorage._load_json("plain string") == {"raw": "plain string"}
+
+
+@pytest.mark.unit
+class TestLlmQuotaLedgerSql:
+    """The free allowance is spent by ONE conditional UPDATE (see
+    tests/unit/test_llm_quota.py for the concurrency semantics); these pin the
+    exact SQL this MySQLStorage issues."""
+
+    @pytest.fixture
+    def storage(self):
+        return MySQLStorage(host="localhost", port=3306, user="test",
+                            password="test", database="test_db")
+
+    def _capture(self, monkeypatch, storage, rowcount=1):
+        cursor = MagicMock()
+        cursor.__enter__ = MagicMock(return_value=cursor)
+        cursor.__exit__ = MagicMock(return_value=False)
+        cursor.rowcount = rowcount
+        cursor.fetchone.return_value = {"granted_tokens": 500, "used_tokens": 20}
+        conn = MagicMock()
+        conn.cursor = MagicMock(return_value=cursor)
+        monkeypatch.setattr(storage, "_connect", lambda include_database=True: conn)
+        return cursor, conn
+
+    def test_reserve_uses_a_conditional_update(self, storage, monkeypatch):
+        cursor, conn = self._capture(monkeypatch, storage, rowcount=1)
+        assert storage.reserve_llm_quota("u1", "2026-12", 10, grant=500) is True
+        updates = [c.args[0] for c in cursor.execute.call_args_list
+                   if "UPDATE llm_quota_ledger" in c.args[0]]
+        assert len(updates) == 1
+        assert "used_tokens + %s <= granted_tokens" in " ".join(updates[0].split())
+        conn.commit.assert_called_once()
+
+    def test_reserve_is_false_when_no_row_matches(self, storage, monkeypatch):
+        cursor, conn = self._capture(monkeypatch, storage, rowcount=0)
+        assert storage.reserve_llm_quota("u1", "2026-12", 10, grant=0) is False
+        conn.commit.assert_called_once()
+
+    def test_first_reservation_creates_the_grant(self, storage, monkeypatch):
+        cursor, _ = self._capture(monkeypatch, storage, rowcount=1)
+        storage.reserve_llm_quota("u1", "2026-12", 1, grant=500)
+        inserts = [c.args[0] for c in cursor.execute.call_args_list
+                   if "INSERT INTO llm_quota_ledger" in c.args[0]]
+        assert len(inserts) == 1
+        assert "ON DUPLICATE KEY UPDATE granted_tokens = granted_tokens" in " ".join(inserts[0].split())
+        insert_call = [c for c in cursor.execute.call_args_list
+                       if "INSERT INTO llm_quota_ledger" in c.args[0]][0]
+        assert insert_call.args[1][2] == 500
+
+    def test_get_quota_returns_the_row_counts(self, storage, monkeypatch):
+        self._capture(monkeypatch, storage)
+        snapshot = storage.get_llm_quota("u1", "2026-12", grant=500)
+        assert snapshot == {"granted": 500, "used": 20}
+

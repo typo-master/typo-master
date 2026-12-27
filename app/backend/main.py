@@ -832,10 +832,19 @@ async def llm_usage(
         _storage.llm_usage_summary, current_user["user_id"], since
     )
     platform = PlatformLLMConfig.from_env()
+    # The free allowance is monthly, so it is only meaningful for the month view.
+    quota = None
+    if monthly:
+        from app.backend import llm_quota
+
+        quota = await asyncio.to_thread(
+            llm_quota.StorageQuota(_storage, current_user["user_id"]).snapshot
+        )
     return {
         "authenticated": True,
         "period": "month" if monthly else "all",
         "usage": usage,
+        "quota": quota,
         "platform_llm_enabled": platform.configured,
         "pricing": platform.pricing,
     }
@@ -1117,6 +1126,36 @@ async def send_message(
         content=request.message,
         created_at=utc_now_iso(),
     )
+    user_github_token = await _resolve_user_github_token(current_user, None)
+    def record_usage(record: Dict[str, Any], credential, conversation: str) -> None:
+        try:
+            _storage.record_llm_usage(record)
+        except Exception:  # pragma: no cover - billing must not break chat
+            logger.exception("failed to record platform LLM usage")
+
+    runtime_result = await agent_runtime.chat(
+        request.message,
+        [*messages, user_record.model_dump()],
+        conversation_id=conversation_id,
+        llm_config=request.llm_config,
+        github_token=user_github_token,
+        llm_user_id=current_user["user_id"],
+        usage_sink=record_usage,
+        quota_storage=_storage,
+    )
+    if not runtime_result.get("success", False):
+        # An exhausted free allowance is the caller's state, not a server
+        # fault: 429 with the same readable refusal the stream path emits.
+        if runtime_result.get("code") == "llm_quota":
+            raise HTTPException(
+                status_code=429, detail=runtime_result.get("error", "quota exhausted")
+            )
+        raise HTTPException(status_code=500, detail=runtime_result.get("error", "chat failed"))
+
+    # The user turn is saved only once the request was actually served: a
+    # refused request must not leave the question sitting in the history with
+    # no reply, which is what happened when it was saved up front (prod
+    # 2026-12-27: two refused messages were later answered together).
     try:
         await asyncio.to_thread(
             _storage.append_message,
@@ -1127,17 +1166,6 @@ async def send_message(
         )
     except ConversationNotFoundError:
         raise HTTPException(status_code=404, detail="conversation not found")
-
-    user_github_token = await _resolve_user_github_token(current_user, None)
-    runtime_result = await agent_runtime.chat(
-        request.message,
-        [*messages, user_record.model_dump()],
-        conversation_id=conversation_id,
-        llm_config=request.llm_config,
-        github_token=user_github_token,
-    )
-    if not runtime_result.get("success", False):
-        raise HTTPException(status_code=500, detail=runtime_result.get("error", "chat failed"))
 
     reply_text = runtime_result.get("reply", "")
     assistant_record = ChatMessageRecord(

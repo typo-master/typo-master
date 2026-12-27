@@ -255,6 +255,119 @@ class MySQLStorage:
                 "ALTER TABLE users ADD COLUMN github_scopes VARCHAR(512) NOT NULL DEFAULT ''"
             )
 
+    def _ensure_llm_quota_table(self, cursor) -> None:
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS llm_quota_ledger (
+              user_id VARCHAR(64) NOT NULL,
+              period VARCHAR(7) NOT NULL,
+              granted_tokens BIGINT NOT NULL DEFAULT 0,
+              used_tokens BIGINT NOT NULL DEFAULT 0,
+              updated_at DATETIME(6) NOT NULL,
+              PRIMARY KEY (user_id, period)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """
+        )
+
+    def reserve_llm_quota(
+        self, user_id: str, period: str, tokens: int, grant: int = 0
+    ) -> bool:
+        """Spend ``tokens`` of this user's free platform allowance atomically.
+
+        Returns False when the allowance is gone, so the caller refuses the
+        request *before* spending the platform's money. The grant is created on
+        first use (``INSERT ... ON DUPLICATE KEY UPDATE granted_tokens=granted_tokens``
+        never re-grants), and the spend is a single conditional UPDATE, so two
+        concurrent requests cannot both spend the last tokens.
+        """
+        tokens = max(0, int(tokens or 0))
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        conn = self._connect()
+        try:
+            with conn.cursor() as cursor:
+                self._ensure_llm_quota_table(cursor)
+                cursor.execute(
+                    """
+                    INSERT INTO llm_quota_ledger
+                      (user_id, period, granted_tokens, used_tokens, updated_at)
+                    VALUES (%s, %s, %s, %s, %s)
+                    ON DUPLICATE KEY UPDATE granted_tokens = granted_tokens
+                    """,
+                    (user_id, period, max(0, int(grant or 0)), 0, now),
+                )
+                cursor.execute(
+                    """
+                    UPDATE llm_quota_ledger
+                    SET used_tokens = used_tokens + %s, updated_at = %s
+                    WHERE user_id = %s AND period = %s
+                      AND used_tokens + %s <= granted_tokens
+                    """,
+                    (tokens, now, user_id, period, tokens),
+                )
+                reserved = int(cursor.rowcount or 0) > 0
+            conn.commit()
+            return reserved
+        finally:
+            conn.close()
+
+    def get_llm_quota(self, user_id: str, period: str, grant: int = 0) -> Dict[str, Any]:
+        """The allowance row for this period, creating the grant if absent."""
+        conn = self._connect()
+        try:
+            with conn.cursor() as cursor:
+                self._ensure_llm_quota_table(cursor)
+                cursor.execute(
+                    """
+                    INSERT INTO llm_quota_ledger
+                      (user_id, period, granted_tokens, used_tokens, updated_at)
+                    VALUES (%s, %s, %s, %s, %s)
+                    ON DUPLICATE KEY UPDATE granted_tokens = granted_tokens
+                    """,
+                    (
+                        user_id,
+                        period,
+                        max(0, int(grant or 0)),
+                        0,
+                        datetime.now(timezone.utc).replace(tzinfo=None),
+                    ),
+                )
+                cursor.execute(
+                    "SELECT granted_tokens, used_tokens FROM llm_quota_ledger "
+                    "WHERE user_id = %s AND period = %s",
+                    (user_id, period),
+                )
+                row = cursor.fetchone() or {}
+            conn.commit()
+            return {
+                "granted": int(row.get("granted_tokens") or 0),
+                "used": int(row.get("used_tokens") or 0),
+            }
+        finally:
+            conn.close()
+
+    def add_llm_quota_usage(self, user_id: str, period: str, tokens: int) -> int:
+        """Record already-served usage beyond the gate's single-token claim."""
+        tokens = max(0, int(tokens or 0))
+        if not tokens:
+            return 0
+        conn = self._connect()
+        try:
+            with conn.cursor() as cursor:
+                self._ensure_llm_quota_table(cursor)
+                cursor.execute(
+                    """
+                    UPDATE llm_quota_ledger
+                    SET used_tokens = used_tokens + %s, updated_at = %s
+                    WHERE user_id = %s AND period = %s
+                    """,
+                    (tokens, datetime.now(timezone.utc).replace(tzinfo=None), user_id, period),
+                )
+                changed = int(cursor.rowcount or 0)
+            conn.commit()
+            return changed
+        finally:
+            conn.close()
+
     def record_llm_usage(self, record: Dict[str, Any]) -> int:
         """Persist one metered platform LLM call. Returns the new row id."""
         if not record.get("platform_funded"):

@@ -151,10 +151,21 @@ export interface LlmUsageSummary {
   amount_usd: number;
 }
 
+/** This month's free platform-token allowance. */
+export interface LlmQuota {
+  granted: number;
+  used: number;
+  remaining: number;
+  exhausted: boolean;
+  percent_used: number;
+}
+
 export interface LlmUsagePayload {
   authenticated: boolean;
   period: "month" | "all";
   usage: LlmUsageSummary | null;
+  /** null when not logged in, or when asking for the all-time view. */
+  quota: LlmQuota | null;
   platform_llm_enabled: boolean;
   pricing?: Record<string, { input_per_million: number; output_per_million: number }>;
 }
@@ -223,6 +234,8 @@ export interface StreamEvent {
   is_error?: boolean;
   error?: string;
   message?: string;
+  /** Stable machine code, e.g. "llm_quota" when the free allowance is spent. */
+  code?: string;
 }
 
 export async function* streamChatMessage(

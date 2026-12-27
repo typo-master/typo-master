@@ -100,6 +100,20 @@ class TestWorkflowsEndpoint:
         assert "task_id" in data
         assert data["status"] == "queued"
 
+    def test_run_workflow_create_pr_requires_user_github_auth(self, client):
+        """A logged-in user without a stored GitHub token cannot open PRs."""
+        response = client.post(
+            "/api/v1/agent/workflows",
+            json={
+                "workflow": "single_project",
+                "owner": "test",
+                "repo": "test-repo",
+                "create_pr": True,
+            },
+        )
+        assert response.status_code == 403
+        assert "repo scope" in response.json()["detail"]
+
     def test_run_workflow_missing_params(self, client):
         """Test workflow without required params."""
         response = client.post(
@@ -206,3 +220,215 @@ class TestPermissionsEndpoint:
             json={"permissions": {"test": True}},
         )
         assert response.status_code == 200
+
+
+@pytest.mark.unit
+class TestTokenLoginEndpoint:
+    """Fallback login when no GitHub OAuth App is configured."""
+
+    def _patch(self, monkeypatch, *, inspect_result=None, inspect_error=None):
+        from app.backend import credential_store
+
+        async def fake_inspect(token):
+            if inspect_error is not None:
+                raise credential_store.CredentialError(*inspect_error)
+            return inspect_result
+
+        async def fake_bind(**kwargs):
+            return {
+                "account_id": "acct-1",
+                "username": inspect_result["username"],
+                "credential_type": "pat_classic",
+                "credential_level": "broad",
+                "can_write": True,
+            }
+
+        monkeypatch.setattr(credential_store, "inspect_token", fake_inspect)
+        monkeypatch.setattr(credential_store, "bind_token_credential", fake_bind)
+
+    def test_token_login_success(self, client, monkeypatch):
+        from app.backend import main as main_module
+
+        info = {
+            "github_id": 42,
+            "username": "octocat",
+            "display_name": "The Octocat",
+            "avatar_url": "https://example.com/a.png",
+            "scopes": ["repo"],
+            "credential_type": "pat_classic",
+            "credential_level": "broad",
+            "can_write": True,
+        }
+        self._patch(monkeypatch, inspect_result=info)
+        main_module._storage.get_or_create_user = (
+            lambda uid, gid, login, name, avatar, email, bio, now: {
+                "user_id": "u-1", "github_id": gid, "username": login,
+                "display_name": name, "avatar_url": avatar, "email": None,
+                "bio": None, "created_at": now, "last_login_at": now,
+                "is_active": True,
+            }
+        )
+        # Token login must work without an Authorization header.
+        client.headers.pop("Authorization", None)
+        resp = client.post("/api/v1/auth/token-login", json={"token": "ghp_abcdef"})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["token"] and data["refresh_token"]
+        assert data["user"]["username"] == "octocat"
+        assert data["user"]["can_write"] is True
+
+    def test_token_login_empty_token(self, client):
+        client.headers.pop("Authorization", None)
+        resp = client.post("/api/v1/auth/token-login", json={"token": "  "})
+        assert resp.status_code == 422
+
+    def test_token_login_invalid_token(self, client, monkeypatch):
+        from app.backend import credential_store
+
+        self._patch(monkeypatch, inspect_result=None, inspect_error=("Token 无效或已过期", "unauthorized"))
+        client.headers.pop("Authorization", None)
+        resp = client.post("/api/v1/auth/token-login", json={"token": "ghp_bad"})
+        assert resp.status_code == 400
+        assert "unauthorized" in resp.json()["detail"]
+
+
+@pytest.mark.unit
+class TestMemorySummaryEndpoint:
+    """Real contribution-memory rollup used by the home page."""
+
+    def test_summary_shape(self, client):
+        resp = client.get("/api/v1/memory/summary")
+        assert resp.status_code == 200
+        data = resp.json()
+        for key in ("repos_touched", "prs_created", "prs_merged", "prs_rejected",
+                    "blocked_repos", "kinds", "stages", "recent", "policy"):
+            assert key in data
+        assert isinstance(data["recent"], list)
+
+
+@pytest.mark.unit
+class TestLlmQuotaEndpoint:
+    """The user must be able to see the free allowance they are spending."""
+
+    def test_usage_reports_the_monthly_allowance(self, client):
+        from app.backend import main as main_module
+
+        storage = main_module._storage
+        client.post("/api/v1/conversations")
+        data = client.get("/api/v1/llm/usage").json()
+        assert data["quota"] is not None
+        assert data["quota"]["granted"] > 0
+        assert data["quota"]["used"] == 0
+        assert data["quota"]["remaining"] == data["quota"]["granted"]
+        # The same row the gate spends from.
+        assert storage.quota  # a ledger row now exists for this user
+
+    def test_usage_without_monthly_flag_has_no_quota(self, client):
+        data = client.get("/api/v1/llm/usage?monthly=false").json()
+        assert data["period"] == "all"
+        assert data["quota"] is None
+
+
+@pytest.mark.unit
+class TestNonStreamingChatMetering:
+    """The JSON chat path must meter too: previously it passed no user id and no
+    sink, so a platform call there was never recorded."""
+
+    def test_chat_passes_user_and_quota_to_the_runtime(self, client):
+        from app.agent.runtime import agent_runtime as mocked_runtime
+
+        conv = client.post("/api/v1/conversations").json()["conversation_id"]
+        mocked_runtime.chat.reset_mock()
+        resp = client.post(
+            f"/api/v1/conversations/{conv}/messages",
+            json={"message": "Hello"},
+        )
+        assert resp.status_code == 200
+        kwargs = mocked_runtime.chat.call_args.kwargs
+        assert kwargs["llm_user_id"] == "test-user"
+        assert kwargs["quota_storage"] is not None
+        assert callable(kwargs["usage_sink"])
+
+    def test_sink_writes_platform_usage_and_ignores_byok(self, client):
+        from app.agent.runtime import agent_runtime as mocked_runtime
+        from app.backend import main as main_module
+
+        conv = client.post("/api/v1/conversations").json()["conversation_id"]
+        mocked_runtime.chat.reset_mock()
+        client.post(f"/api/v1/conversations/{conv}/messages", json={"message": "Hello"})
+        sink = mocked_runtime.chat.call_args.kwargs["usage_sink"]
+        sink({"platform_funded": True, "total_tokens": 5, "user_id": "test-user"}, None, conv)
+        sink({"platform_funded": False, "total_tokens": 99}, None, conv)
+        calls = main_module._storage.record_llm_usage_calls
+        assert calls == [5]  # only the platform-funded call was recorded
+
+
+@pytest.mark.unit
+class TestExhaustedAllowanceEndpoint:
+    """A user who spent the free tokens gets a readable refusal through the API
+    contract, not a generic 500."""
+
+    def test_exhausted_allowance_returns_readable_429(self, client):
+        from app.backend import main as main_module
+
+        from unittest.mock import AsyncMock
+
+        from app.agent.runtime import agent_runtime as mocked_runtime
+        from app.backend import llm_quota
+
+        conv = client.post("/api/v1/conversations").json()["conversation_id"]
+        # The gate refuses before the agent runs; the endpoint must surface that
+        # refusal as 429 with the readable message, not a generic 500.
+        refusal = llm_quota.refusal_message(
+            {"granted": 1_000, "used": 1_000, "remaining": 0}
+        )
+        mocked_runtime.chat = AsyncMock(
+            return_value={"success": False, "code": "llm_quota", "error": refusal}
+        )
+        resp = client.post(
+            f"/api/v1/conversations/{conv}/messages", json={"message": "Hello"}
+        )
+        assert resp.status_code == 429
+        detail = resp.json()["detail"]
+        assert "免费平台额度已用完" in detail
+        assert "API Key" in detail
+
+
+@pytest.mark.unit
+class TestRefusedMessageNotStored:
+    """A refused request must not leave its question in the conversation: the
+    answer to it would otherwise arrive later, attached to no question."""
+
+    def _messages(self, client, conv_id):
+        return client.get(f"/api/v1/conversations/{conv_id}/messages").json()["messages"]
+
+    def test_refused_json_chat_does_not_store_the_user_turn(self, client):
+        from unittest.mock import AsyncMock
+
+        from app.agent.runtime import agent_runtime as mocked_runtime
+
+        conv = client.post("/api/v1/conversations").json()["conversation_id"]
+        mocked_runtime.chat = AsyncMock(
+            return_value={"success": False, "code": "llm_quota", "error": "额度已用完"}
+        )
+        resp = client.post(
+            f"/api/v1/conversations/{conv}/messages", json={"message": "问一句"}
+        )
+        assert resp.status_code == 429
+        assert self._messages(client, conv) == []
+
+    def test_served_json_chat_still_stores_both_turns(self, client):
+        from unittest.mock import AsyncMock
+
+        from app.agent.runtime import agent_runtime as mocked_runtime
+
+        mocked_runtime.chat = AsyncMock(
+            return_value={"success": True, "reply": "答复", "mode": "agentic"}
+        )
+        conv = client.post("/api/v1/conversations").json()["conversation_id"]
+        resp = client.post(
+            f"/api/v1/conversations/{conv}/messages", json={"message": "问一句"}
+        )
+        assert resp.status_code == 200
+        roles = [m["role"] for m in self._messages(client, conv)]
+        assert roles == ["user", "assistant"]

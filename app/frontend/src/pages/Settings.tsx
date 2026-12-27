@@ -15,6 +15,7 @@ import {
   Tabs,
   Tag,
   List,
+  Progress,
 } from "antd";
 import {
   ApiOutlined,
@@ -308,18 +309,41 @@ export default function SettingsPage() {
                     {llmUsage.platform_llm_enabled ? "平台 AI 已配置" : "平台 AI 未配置"}
                   </Tag>
                 </div>
-                {llmUsage.authenticated && llmUsage.usage ? (
-                  <Space size={24} wrap>
-                    <Text>调用 {llmUsage.usage.calls} 次</Text>
-                    <Text>Token {llmUsage.usage.total_tokens.toLocaleString()}</Text>
-                    <Text>约 ${llmUsage.usage.amount_usd.toFixed(4)}</Text>
+                {llmUsage.quota ? (
+                  <Space direction="vertical" size={8} style={{ width: "100%" }}>
+                    <Progress
+                      percent={llmUsage.quota.percent_used}
+                      status={llmUsage.quota.exhausted ? "exception" : "active"}
+                      strokeColor={llmUsage.quota.exhausted ? "var(--danger)" : "var(--accent)"}
+                      showInfo={false}
+                    />
+                    <Space size={24} wrap>
+                      <Text>
+                        免费额度剩余{" "}
+                        <Text strong>{llmUsage.quota.remaining.toLocaleString()}</Text> /{" "}
+                        {llmUsage.quota.granted.toLocaleString()} tokens
+                      </Text>
+                      <Text type="secondary">本月已用 {llmUsage.quota.used.toLocaleString()}</Text>
+                    </Space>
+                    <Text type={llmUsage.quota.exhausted ? "warning" : "secondary"}>
+                      {llmUsage.quota.exhausted
+                        ? "本月免费额度已用完，下个月 1 号恢复；现在可填入你自己的 API Key 继续使用。"
+                        : "免费额度每月 1 号重置；填入你自己的 API Key 则不计平台额度。"}
+                    </Text>
                   </Space>
                 ) : (
                   <Text type="secondary">
                     {llmUsage.authenticated
-                      ? "本月尚未使用平台额度。使用自带 Key 不会产生平台费用。"
-                      : "登录后可查看平台额度用量；使用自带 Key 时无需登录也能计费到你的服务商。"}
+                      ? "登录后可查看每月免费额度。"
+                      : "登录后可领取每月免费额度；使用自带 Key 时无需登录也能计费到你的服务商。"}
                   </Text>
+                )}
+                {llmUsage.authenticated && llmUsage.usage && (
+                  <Space size={24} wrap>
+                    <Text type="secondary">本月调用 {llmUsage.usage.calls} 次</Text>
+                    <Text type="secondary">Token {llmUsage.usage.total_tokens.toLocaleString()}</Text>
+                    <Text type="secondary">约 ${llmUsage.usage.amount_usd.toFixed(4)}</Text>
+                  </Space>
                 )}
               </Space>
             </Card>
