@@ -45,3 +45,25 @@ def test_model_env_also_covers_the_cli_side_queries(monkeypatch):
     assert options.env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "deepseek-v4.1-flash"
     assert options.env["ANTHROPIC_SMALL_FAST_MODEL"] == "deepseek-v4.1-flash"
     assert options.env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
+
+
+@pytest.mark.unit
+def test_builtin_cli_tools_are_disabled_and_ambient_config_ignored():
+    """The loop may use exactly the product's MCP tools.
+
+    Live check 2026-12-27: the CLI inherited the server's environment and the
+    project's ``.claude/`` settings, so the model had Bash/Read/Grep and ran a
+    real ``ls``/``grep`` against the working tree. ``tools=[]``,
+    ``setting_sources=[]`` and ``strict_mcp_config`` are what actually turn
+    that off — an empty ``allowed_tools`` list alone did not.
+    """
+    options = build_options(
+        ClaudeSdkConfig(model="m", api_base_url="https://gw/v1", api_key="k"),
+        "prompt",
+        mcp_server=object(),
+    )
+    assert options.tools == []
+    assert options.setting_sources == []
+    assert options.strict_mcp_config is True
+    # The product's own tools stay reachable.
+    assert options.allowed_tools == ["mcp__typo-master__*"]

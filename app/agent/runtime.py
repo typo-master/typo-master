@@ -2103,6 +2103,7 @@ class TypeAgentRuntime:
             return await self._handle_run_command(normalized)
 
         parts: List[str] = []
+        warnings: List[str] = []
         async for event in self.chat_stream(
             normalized, conversation_history, conversation_id=conversation_id,
             llm_config=llm_config, github_token=github_token,
@@ -2111,6 +2112,9 @@ class TypeAgentRuntime:
         ):
             if event.get("type") == "message":
                 parts.append(event.get("text", ""))
+            elif event.get("type") == "warning":
+                if event.get("message"):
+                    warnings.append(str(event["message"]))
             elif event.get("type") == "error":
                 return {
                     "success": False,
@@ -2123,6 +2127,7 @@ class TypeAgentRuntime:
             "mode": self._agent.provider_config.provider,
             "reply": "".join(parts).strip(),
             "model": self._agent.provider_config.model,
+            "warning": "; ".join(warnings) or None,
         }
 
     async def _handle_run_command(self, text: str) -> Dict[str, Any]:

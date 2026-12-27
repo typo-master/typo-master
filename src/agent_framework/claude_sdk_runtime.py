@@ -123,10 +123,17 @@ def build_options(
     executed by the CLI, and the loop stalls until ``max_turns``. MCP tools are
     addressed as ``mcp__<server>__<tool>``.
 
-    Built-in CLI tools (Read/Glob/Grep/Bash) are intentionally *not* allowed:
-    the loop's capabilities are the product's own MCP tools, so the model can
-    neither run shell commands nor read files outside the deterministic
-    pipeline.
+    Built-in CLI tools (Read/Glob/Grep/Bash) are disabled twice over:
+      * ``tools=[]`` removes them from the model's tool list entirely, and
+      * ``setting_sources=[]`` + ``strict_mcp_config`` stop the CLI from loading
+        the machine's user/project settings and any ambient MCP servers.
+
+    Before this was only a comment: ``allowed_tools`` listed the MCP tools but
+    never turned the built-ins off, so the CLI's inherited environment plus the
+    project's own ``.claude/`` settings made Bash/Read usable. A live check
+    (2026-12-27) caught the model running ``ls``/``grep`` against the server's
+    working tree. The loop's capabilities must be exactly the product's MCP
+    tools.
     """
     mcp_servers = None
     allowed_tools: List[str] = []
@@ -141,6 +148,10 @@ def build_options(
         "mcp_servers": mcp_servers,
         "allowed_tools": allowed_tools,
         "include_partial_messages": True,
+        # No built-in tools, no user/project settings, no ambient MCP servers.
+        "tools": [],
+        "setting_sources": [],
+        "strict_mcp_config": True,
     }
     if config.model:
         options["model"] = config.model

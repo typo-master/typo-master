@@ -43,6 +43,32 @@ Key 的入口**都要先过闸门、再按真实用量记账。本文逐条列�
    `_ToolLLMGate.settle` 以 `prompt_tokens`（由调用方估算）+ `len(output)//4` 结算；有 `usage`
    字段时优先用真实值。这一估算只会**偏低**，不会让用户少付。
 
+## 端到端验证
+
+一条命令覆盖整条流程，两种模式共用一份清单：
+
+```bash
+venv311/bin/python scripts/llm_allowance_e2e.py            # 进程内，约 1 秒，零网络
+venv311/bin/python scripts/llm_allowance_e2e.py --json     # 机器可读
+TYPOMASTER_E2E_JWT=... venv311/bin/python scripts/llm_allowance_e2e.py \
+    --base-url https://typomaster-api.myaigchub.cn         # 对真实实例
+```
+
+进程内模式用真实路由、真实 `agent_runtime` 与真实账本代码，只替换 MySQL（换成同样执行
+"单条条件 UPDATE" 规则的内存账本）和模型网关（桩流），因此可重复、免费、不依赖网络；
+`tests/unit/test_e2e_llm_allowance_flow.py` 把它作为子进程跑一遍并断言全 PASS。
+live 模式对真实网关发真实请求；需要控制额度的步骤（4–6）只在实例额度已耗尽时执行，BYOK（7）
+需要操作员提供 `TYPOMASTER_E2E_BYOK_*`，否则报 **SKIP**（不是 PASS，报告不会夸大）。
+
+### 真实实例验收时修掉的两个缺陷（2026-12-27）
+
+- **内置 CLI 工具越界**：`build_options` 只列了 MCP 工具却从未禁用内置工具，CLI 子进程还继承了
+  服务进程的环境与仓库 `.claude/` 设置，模型真的执行了 `ls`/`grep` 读取服务器工作目录。现以
+  `tools=[]` + `setting_sources=[]` + `strict_mcp_config=True` 三重关闭。
+- **达到步数上限被当成失败**：CLI 的终态 `ResultMessage` 以 `Reached maximum number of turns`
+  报错，JSON 聊天因此对**已经给出的回答**返回 500。现降级为 warning（回答保留），真实 API 错误
+  仍是 error；`TypeAgentRuntime.chat` 把 warning 带到响应里。
+
 ## 相关文件
 
 - `app/backend/llm_quota.py` — 额度数学 + 闸门适配器

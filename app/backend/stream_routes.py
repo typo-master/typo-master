@@ -45,17 +45,9 @@ async def stream_message(
     messages = await asyncio.to_thread(_storage.get_conversation_messages, conversation_id)
     if messages is None:
         raise HTTPException(status_code=404, detail="conversation not found")
-
-    try:
-        await asyncio.to_thread(
-            _storage.append_message,
-            conversation_id,
-            "user",
-            request.message,
-            utc_now_iso(),
-        )
-    except ConversationNotFoundError:
-        raise HTTPException(status_code=404, detail="conversation not found")
+    # The turn's own timestamp, taken when the request arrived, so a served
+    # question is stamped before its reply rather than after.
+    user_message_at = utc_now_iso()
 
     # Act as the logged-in user so tools opened inside the loop run with their
     # own GitHub permissions rather than a shared server token.
@@ -92,9 +84,20 @@ async def stream_message(
                 quota_storage=_storage,
             ):
                 yield sse_serialize(event)
-                # Persist assistant text once we have the final message.
+                # The question is saved only once the request was actually
+                # served. The JSON route made this fix first (prod 2026-12-27);
+                # the stream route kept saving the prompt up front, so a refused
+                # question sat in the history with no reply and was answered
+                # together with the next one that got through.
                 if event.get("type") == "message":
                     try:
+                        await asyncio.to_thread(
+                            _storage.append_message,
+                            conversation_id,
+                            "user",
+                            request.message,
+                            user_message_at,
+                        )
                         await asyncio.to_thread(
                             _storage.append_message,
                             conversation_id,
