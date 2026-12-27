@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react";
+import { useAuth } from "../contexts/AuthContext";
 import {
   Card,
   Form,
@@ -13,9 +14,9 @@ import {
   message,
   Tabs,
   Tag,
+  List,
 } from "antd";
 import {
-  SettingOutlined,
   ApiOutlined,
   GithubOutlined,
   SaveOutlined,
@@ -32,13 +33,92 @@ import {
 import { useConfig, defaultConfig } from "../config";
 import {
   fetchPermissions,
-  updatePermissions
+  updatePermissions,
+  fetchGithubAccounts,
+  activateGithubAccount,
+  unbindGithubAccount,
+  fetchCredentialKinds,
+  bindGithubToken,
+  type GithubAccount,
 } from "../api";
 import MCPManager from "../components/MCPManager";
+import { PageHeader } from "../components/PageParts";
+import { Cpu, GithubLogo, ShieldCheck, Plugs, Key, Robot } from "@phosphor-icons/react";
+import "./settings.css";
+import { fetchLlmUsage, type LlmUsagePayload } from "../api";
+import {
+  isLockedByMasterSwitch,
+  MASTER_SWITCH_CLOSED_WARNING,
+} from "./permissionLock";
 
 const { Title, Text, Paragraph } = Typography;
 
 export default function SettingsPage() {
+  const { authenticated, user, githubWriteReady, reauthorize, loginWithToken } = useAuth();
+  const [accounts, setAccounts] = useState<GithubAccount[]>([]);
+  const [activeAccountId, setActiveAccountId] = useState<string | null>(null);
+  const [accountBusy, setAccountBusy] = useState<string | null>(null);
+  const [githubTokenLoading, setGithubTokenLoading] = useState(false);
+  const [credentialKinds, setCredentialKinds] = useState<any[]>([]);
+  const [authWarnings, setAuthWarnings] = useState<string[]>([]);
+  const [llmUsage, setLlmUsage] = useState<LlmUsagePayload | null>(null);
+
+  const loadAccounts = () => {
+    if (!authenticated) {
+      setAccounts([]);
+      setActiveAccountId(null);
+      return;
+    }
+    fetchGithubAccounts()
+      .then((data) => {
+        setAccounts(data.accounts || []);
+        setActiveAccountId(data.active_account_id ?? null);
+      })
+      .catch(() => { /* 未登录或后端不可用时不阻塞页面 */ });
+  };
+
+  useEffect(() => {
+    loadAccounts();
+  }, [authenticated]);
+
+  useEffect(() => {
+    fetchCredentialKinds()
+      .then((d) => setCredentialKinds(d.kinds || []))
+      .catch(() => { /* 展示层失败不阻塞 */ });
+  }, []);
+
+  useEffect(() => {
+    if (!authenticated) { setAuthWarnings([]); return; }
+    import("../api").then(({ fetchAuthMe }) => fetchAuthMe())
+      .then((d: any) => setAuthWarnings(Array.isArray(d?.warnings) ? d.warnings : []))
+      .catch(() => { /* ignore */ });
+  }, [authenticated]);
+
+  useEffect(() => {
+    // Platform usage is only meaningful for a logged-in user; BYOK costs never
+    // appear here because they are paid at the user's own provider.
+    fetchLlmUsage()
+      .then((d) => setLlmUsage(d))
+      .catch(() => setLlmUsage(null));
+  }, [authenticated]);
+
+  const switchAccount = (id: string) => {
+    setAccountBusy(id);
+    activateGithubAccount(id)
+      .then(() => loadAccounts())
+      .then(() => message.success("已切换当前 GitHub 账号"))
+      .catch((err) => message.error(`切换失败: ${err.message}`))
+      .finally(() => setAccountBusy(null));
+  };
+
+  const removeAccount = (id: string) => {
+    setAccountBusy(id);
+    unbindGithubAccount(id)
+      .then(() => loadAccounts())
+      .then(() => message.success("已解绑该 GitHub 账号"))
+      .catch((err) => message.error(`解绑失败: ${err.message}`))
+      .finally(() => setAccountBusy(null));
+  };
   const { config, updateConfig, updateLLMConfig } = useConfig();
   const [llmForm] = Form.useForm();
   const [githubForm] = Form.useForm();
@@ -90,15 +170,42 @@ export default function SettingsPage() {
     });
   };
 
-  const handleSaveGithub = (values: any) => {
-    updateConfig({
-      ...config,
-      githubToken: values.token,
-    });
-    message.success({
-      content: "GitHub Token 已保存",
-      icon: <CheckCircleOutlined />,
-    });
+  const handleSaveGithub = async (values: any) => {
+    const token = (values?.token || "").trim();
+    if (!token) {
+      message.warning("请输入 GitHub Token");
+      return;
+    }
+    if (authenticated) {
+      // 已登录：把 Token 绑定到当前产品账号（服务端会校验并加密存储）。
+      setGithubTokenLoading(true);
+      try {
+        const res: any = await bindGithubToken(token, values?.displayName);
+        message.success({
+          content: `已绑定账号 ${res.account?.username || ""}（${res.account?.label || "已授权"}）`,
+          icon: <CheckCircleOutlined />,
+        });
+        loadAccounts();
+        githubForm.resetFields();
+      } catch (err: any) {
+        message.error(`绑定失败：${err.message}`);
+      } finally {
+        setGithubTokenLoading(false);
+      }
+      return;
+    }
+    // 未登录：用 Token 直接登录（服务端校验后签发会话并绑定账号），不再只存浏览器。
+    setGithubTokenLoading(true);
+    try {
+      await loginWithToken(token);
+      message.success({ content: "已使用 GitHub Token 登录", icon: <CheckCircleOutlined /> });
+      githubForm.resetFields();
+      loadAccounts();
+    } catch (err: any) {
+      message.error(`登录失败：${err.message}`);
+    } finally {
+      setGithubTokenLoading(false);
+    }
   };
 
   const handleSavePermissions = async (key: string, value: boolean) => {
@@ -131,8 +238,8 @@ export default function SettingsPage() {
   const permissionDescriptions: Record<string, { label: string; description: string; risk?: string }> = {
     global_remote_enabled: {
       label: "远程/高风险操作总开关",
-      description: "关闭时，所有远程/高风险操作将被全局禁用",
-      risk: "关闭后所有远程操作（Git推送、PR创建、外部API调用等）将被拒绝"
+      description: MASTER_SWITCH_CLOSED_WARNING,
+      risk: MASTER_SWITCH_CLOSED_WARNING,
     },
     git_clone: { label: "Git Clone", description: "克隆远程仓库", risk: "允许从远程仓库下载代码" },
     git_fetch: { label: "Git Fetch", description: "获取远程更新", risk: "允许与远程仓库通信" },
@@ -174,22 +281,49 @@ export default function SettingsPage() {
   const items = [
     {
       key: "llm",
-      label: (
-        <Space>
-          <RobotOutlined />
-          大模型配置
-        </Space>
-      ),
+      label: <Space><Cpu size={16} />模型</Space>,
       children: (
         <Card className="flat-card">
           <Alert
             type="info"
             showIcon
             icon={<InfoCircleOutlined />}
-            message="关于 LLM 配置"
-            description="配置大模型 API 后，系统将使用 AI 进行智能拼写检查、修复建议和 PR 决策。支持 OpenAI 格式 API 的任何模型。"
-            style={{ marginBottom: 24 }}
+            message="两种模型来源，费用归属不同"
+            description={
+              <span>
+                填入你自己的 API Key 时，请求直连你的模型服务商，<b>本平台不计费、不保存密钥之外的用量</b>；
+                留空则使用平台提供的额度，按实际 Token 计入你的账号用量（见下方月度统计）。
+                支持任何 OpenAI 格式的模型服务。
+              </span>
+            }
+            style={{ marginBottom: 16 }}
           />
+
+          {llmUsage && (
+            <Card size="small" className="flat-card" style={{ marginBottom: 24 }}>
+              <Space direction="vertical" size={4} style={{ width: "100%" }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%" }}>
+                  <Text strong>平台额度用量（本月）</Text>
+                  <Tag color={llmUsage.platform_llm_enabled ? "green" : "default"}>
+                    {llmUsage.platform_llm_enabled ? "平台 AI 已配置" : "平台 AI 未配置"}
+                  </Tag>
+                </div>
+                {llmUsage.authenticated && llmUsage.usage ? (
+                  <Space size={24} wrap>
+                    <Text>调用 {llmUsage.usage.calls} 次</Text>
+                    <Text>Token {llmUsage.usage.total_tokens.toLocaleString()}</Text>
+                    <Text>约 ${llmUsage.usage.amount_usd.toFixed(4)}</Text>
+                  </Space>
+                ) : (
+                  <Text type="secondary">
+                    {llmUsage.authenticated
+                      ? "本月尚未使用平台额度。使用自带 Key 不会产生平台费用。"
+                      : "登录后可查看平台额度用量；使用自带 Key 时无需登录也能计费到你的服务商。"}
+                  </Text>
+                )}
+              </Space>
+            </Card>
+          )}
 
           <Form
             form={llmForm}
@@ -254,12 +388,11 @@ export default function SettingsPage() {
               label={
                 <Space>
                   <KeyOutlined />
-                  <span>API Key</span>
+                  <span>API Key（可选）</span>
                 </Space>
               }
               name="apiKey"
-              rules={[{ required: config.llm.enabled, message: "请输入 API Key" }]}
-              extra="您的 OpenAI API Key 或兼容服务的 API Key"
+              extra="留空即使用平台额度（deepseek-v4.1-flash）；填入你自己的 Key 则请求直连你的服务商，本平台不计费"
             >
               <Input
                 type={showApiKey ? "text" : "password"}
@@ -326,20 +459,137 @@ export default function SettingsPage() {
     },
     {
       key: "github",
-      label: (
-        <Space>
-          <GithubOutlined />
-          GitHub 配置
-        </Space>
-      ),
+      label: <Space><GithubLogo size={16} />GitHub</Space>,
       children: (
         <Card className="flat-card">
+          {authWarnings.length > 0 && (
+            <Alert
+              type="error"
+              showIcon
+              style={{ marginBottom: 16 }}
+              message="服务端配置不完整"
+              description={
+                <ul style={{ margin: "4px 0 0 16px", padding: 0, fontSize: 13 }}>
+                  {authWarnings.map((w) => <li key={w}>{w}</li>)}
+                </ul>
+              }
+            />
+          )}
+          {authenticated && (
+            <div style={{ marginBottom: 16 }}>
+              <Space style={{ width: "100%", justifyContent: "space-between" }}>
+                <Typography.Text strong>已绑定的 GitHub 账号</Typography.Text>
+                <Button size="small" onClick={reauthorize}>+ 添加账号</Button>
+              </Space>
+              <List
+                size="small"
+                style={{ marginTop: 8 }}
+                dataSource={accounts}
+                locale={{ emptyText: "尚未绑定 GitHub 账号" }}
+                renderItem={(acc) => (
+                  <List.Item
+                    actions={[
+                      acc.active ? (
+                        <Tag color="success" key="active">当前使用</Tag>
+                      ) : (
+                        <Button
+                          key="switch"
+                          size="small"
+                          type="link"
+                          loading={accountBusy === acc.account_id}
+                          onClick={() => switchAccount(acc.account_id)}
+                        >
+                          切换
+                        </Button>
+                      ),
+                      <Button
+                        key="remove"
+                        size="small"
+                        type="link"
+                        danger
+                        loading={accountBusy === acc.account_id}
+                        onClick={() => removeAccount(acc.account_id)}
+                      >
+                        解绑
+                      </Button>,
+                    ]}
+                  >
+                    <Space wrap>
+                      <GithubOutlined />
+                      <Typography.Text strong>{acc.username}</Typography.Text>
+                      <Tag color={acc.can_write ? "blue" : "default"}>
+                        {acc.can_write ? "可写" : "只读"}
+                      </Tag>
+                      {acc.token_expires_at && (
+                        <Tag color={new Date(acc.token_expires_at) < new Date() ? "red" : "gold"}>
+                          {new Date(acc.token_expires_at) < new Date()
+                            ? "已过期"
+                            : `到期 ${acc.token_expires_at.slice(0, 10)}`}
+                        </Tag>
+                      )}
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        {acc.label || acc.credential_type || ""}
+                      </Typography.Text>
+                    </Space>
+                  </List.Item>
+                )}
+              />
+              <Divider style={{ margin: "12px 0" }} />
+            </div>
+          )}
+
+          {credentialKinds.length > 0 && (
+            <Alert
+              type="info"
+              showIcon
+              icon={<InfoCircleOutlined />}
+              style={{ marginBottom: 16 }}
+              message="登录与授权是两件事"
+              description={
+                <ul style={{ margin: "4px 0 0 16px", padding: 0, fontSize: 13 }}>
+                  <li>「用 GitHub 登录」只确认你是谁。</li>
+                  <li>「授权」才决定我们能不能替你操作仓库 / 开 PR，可按需选择不同方式：</li>
+                  {credentialKinds.map((k) => (
+                    <li key={k.type}>
+                      <strong>{k.label}</strong>
+                      {k.repo_scoped ? "（可限定到部分仓库）" : "（作用于你全部仓库）"}
+                      {k.short_lived ? " · 短期令牌自动续期" : ""}
+                      <span style={{ color: "#888" }}> — {k.how_to_get}</span>
+                    </li>
+                  ))}
+                </ul>
+              }
+            />
+          )}
+
+          <Alert
+            type={githubWriteReady ? "success" : "warning"}
+            showIcon
+            icon={<CheckCircleOutlined />}
+            message="使用 GitHub 账号授权（推荐）"
+            description={githubWriteReady
+              ? `已通过 GitHub OAuth 授权 ${user?.username || ""}，系统将代表该账号创建/管理 Pull Request。`
+              : authenticated
+                ? "已登录，但尚未获得 repo 写权限。点下方按钮重新授权，之后即可代表你的账号创建 PR。"
+                : "登录 GitHub 并授权 repo 权限，系统即可代表你的账号创建/管理 Pull Request。"}
+            style={{ marginBottom: 12 }}
+            action={
+              <Button size="small" type="primary" onClick={reauthorize}>
+                {githubWriteReady ? "重新授权" : "授权 GitHub"}
+              </Button>
+            }
+          />
+
+          <Divider orientation="left" plain>
+            或使用 Personal Access Token
+          </Divider>
+
           <Alert
             type="info"
             showIcon
             icon={<InfoCircleOutlined />}
             message="关于 GitHub Token"
-            description="配置 GitHub Token 后，系统可以扫描您的仓库、创建 Pull Request 以及获取仓库信息。Token 仅保存在本地浏览器中。"
+            description="也可以直接配置 GitHub Token。Token 仅保存在本地浏览器中。"
             style={{ marginBottom: 24 }}
           />
 
@@ -397,8 +647,9 @@ export default function SettingsPage() {
                 htmlType="submit"
                 icon={<SaveOutlined />}
                 size="large"
+                loading={githubTokenLoading}
               >
-                保存 GitHub Token
+                {authenticated ? "绑定到我的账号" : "使用 Token 登录"}
               </Button>
             </Form.Item>
           </Form>
@@ -424,12 +675,7 @@ export default function SettingsPage() {
     },
     {
       key: "permissions",
-      label: (
-        <Space>
-          <KeyOutlined />
-          权限控制
-        </Space>
-      ),
+      label: <Space><ShieldCheck size={16} />权限</Space>,
       children: (
         <Card className="flat-card">
           <Alert
@@ -445,7 +691,7 @@ export default function SettingsPage() {
             <Space direction="vertical" style={{ width: "100%" }}>
               <Space style={{ width: "100%", justifyContent: "space-between" }}>
                 <Space direction="vertical" size={0}>
-                  <Title level={5} style={{ margin: 0, color: "#d46b08" }}>
+                  <Title level={5} style={{ margin: 0, color: "var(--warning)" }}>
                     🔒 远程/高风险操作总开关
                   </Title>
                   <Text type="secondary">
@@ -498,9 +744,10 @@ export default function SettingsPage() {
                 <Space direction="vertical" style={{ width: "100%" }} size="middle">
                   {items.map((permissionKey) => {
                     const desc = permissionDescriptions[permissionKey];
-                    const isRemote = permissionKey !== "global_remote_enabled" &&
-                      !["git_checkout", "git_create_branch", "git_add", "git_commit", "fs_read"].includes(permissionKey);
-                    const isDisabled = isRemote && !permissions["global_remote_enabled"];
+                    const isDisabled = isLockedByMasterSwitch(
+                      permissionKey,
+                      Boolean(permissions["global_remote_enabled"]),
+                    );
                     return (
                       <Space
                         key={permissionKey}
@@ -542,32 +789,23 @@ export default function SettingsPage() {
     },
     {
       key: "mcp",
-      label: (
-        <Space>
-          <ApiOutlined />
-          MCP 配置
-        </Space>
-      ),
+      label: <Space><Plugs size={16} />MCP</Space>,
       children: <MCPManager />
     },
   ];
 
   return (
     <div className="settings-page">
-      <Title level={2} style={{ margin: 0, color: "#166534", marginBottom: 16 }}>
-        <SettingOutlined /> 系统设置
-      </Title>
-
-      <Paragraph style={{ color: "#5a6c7d", marginBottom: 24 }}>
-        配置大模型 API、GitHub Token，并管理系统权限开关
-      </Paragraph>
-
+      <PageHeader
+        eyebrow="设置"
+        title="控制台设置"
+        lead="配置模型端点、绑定 GitHub 账号，并逐项决定哪些操作允许执行。"
+      />
       <Tabs
         activeKey={activeTab}
         onChange={setActiveTab}
         items={items}
-        type="card"
-        size="large"
+        className="settings-tabs"
       />
     </div>
   );
