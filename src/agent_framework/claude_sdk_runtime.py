@@ -285,17 +285,39 @@ def _unwrap_tool_result(content: Any) -> str:
 
 
 def _usage_event(raw: Any) -> Optional[Dict[str, Any]]:
-    """Extract token usage from a ``ResultMessage`` into a canonical event."""
+    """Extract token usage from a ``ResultMessage`` into a canonical event.
+
+    ``usage`` on the SDK result is the *cumulative* figure for the turn, and
+    the CLI reports at most one result per turn, so it is the right number to
+    bill. A gateway that omits it (some OpenAI-compatible ones answer only
+    inside ``model_usage``) must not yield ``None``: that would quietly
+    settle the allowance at the reservation's single token while the platform
+    had really paid for thousands (seen live on 2026-12-29).
+    """
     usage = getattr(raw, "usage", None)
     if not isinstance(usage, dict) or not usage:
-        return None
+        usage = _usage_from_model_usage(getattr(raw, "model_usage", None))
     input_tokens = int(usage.get("input_tokens") or 0)
     output_tokens = int(usage.get("output_tokens") or 0)
     cache_read = int(usage.get("cache_read_input_tokens") or 0)
     cache_write = int(usage.get("cache_creation_input_tokens") or 0)
+    if not (input_tokens or output_tokens):
+        # Some gateways answer with a zeroed ``usage`` and put the truth in
+        # ``model_usage`` (live, 2026-12-29). Take the second opinion before
+        # deciding the call was free.
+        fallback = _usage_from_model_usage(getattr(raw, "model_usage", None))
+        input_tokens += fallback["input_tokens"]
+        output_tokens += fallback["output_tokens"]
+    if not (input_tokens or output_tokens or cache_read or cache_write):
+        # Nothing to bill; do not emit a zero usage event, which reads as
+        # "the call was free".
+        return None
     return {
         "type": "usage",
-        "input_tokens": input_tokens,
+        # Prompt-side tokens = fresh input + cache reads + cache writes: all
+        # of them are billed by the provider, so the allowance must count
+        # them too (a cached reply is cheaper, not free).
+        "input_tokens": input_tokens + cache_read + cache_write,
         "output_tokens": output_tokens,
         "cache_read_input_tokens": cache_read,
         "cache_creation_input_tokens": cache_write,
@@ -303,6 +325,19 @@ def _usage_event(raw: Any) -> Optional[Dict[str, Any]]:
         "num_turns": getattr(raw, "num_turns", None),
         "model_usage": getattr(raw, "model_usage", None),
     }
+
+
+def _usage_from_model_usage(model_usage: Any) -> Dict[str, int]:
+    """Sum ``model_usage`` (camelCase SDK shape) for a gateway that omits ``usage``."""
+    totals = {"input_tokens": 0, "output_tokens": 0}
+    if not isinstance(model_usage, dict):
+        return totals
+    for entry in model_usage.values():
+        if not isinstance(entry, dict):
+            continue
+        totals["input_tokens"] += int(entry.get("inputTokens") or 0)
+        totals["output_tokens"] += int(entry.get("outputTokens") or 0)
+    return totals
 
 
 async def normalize_message(raw: Any) -> AsyncIterator[Dict[str, Any]]:
