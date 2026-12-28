@@ -160,12 +160,26 @@ export interface LlmQuota {
   percent_used: number;
 }
 
+export interface LlmNextStep {
+  /** "configure_own_key" today: add your own OpenAI-compatible key. */
+  action: string;
+  /** Product route to act on it (e.g. "/settings"). */
+  path: string;
+  fields?: string[];
+  resets_on?: string;
+  monthly_grant?: number;
+}
+
 export interface LlmUsagePayload {
   authenticated: boolean;
   period: "month" | "all";
   usage: LlmUsageSummary | null;
   /** null when not logged in, or when asking for the all-time view. */
   quota: LlmQuota | null;
+  /** "available" | "exhausted" | "month_view_only"; absent when anonymous. */
+  quota_state?: string;
+  /** What to do when the allowance is spent (own key on /settings). */
+  next_step?: LlmNextStep;
   platform_llm_enabled: boolean;
   pricing?: Record<string, { input_per_million: number; output_per_million: number }>;
 }
@@ -236,6 +250,10 @@ export interface StreamEvent {
   message?: string;
   /** Stable machine code, e.g. "llm_quota" when the free allowance is spent. */
   code?: string;
+  /** The month's allowance at refusal time (only on code="llm_quota"). */
+  quota?: LlmQuota | null;
+  /** Where to get more tokens (only on code="llm_quota"). */
+  next_step?: LlmNextStep;
 }
 
 export async function* streamChatMessage(

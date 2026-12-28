@@ -249,9 +249,17 @@ class _ToolLLMGate:
             snap = self.quota_gate.snapshot()
         except Exception:  # pragma: no cover
             snap = None
-        from app.backend.llm_quota import refusal_message
+        from app.backend.llm_quota import refusal_message, SETTINGS_PATH
 
-        return {"implied": refusal_message(snap), "quota": snap}
+        return {
+            "implied": refusal_message(snap),
+            "quota": snap,
+            "next_step": {
+                "action": "configure_own_key",
+                "path": SETTINGS_PATH,
+                "fields": ["API 地址", "模型名称", "API Key"],
+            },
+        }
 
     def settle(self, *, prompt_tokens: int, output_text: str = "", usage: Dict[str, Any] | None = None) -> None:
         """Settle the served call. ``usage`` (if present) wins over estimates."""
@@ -521,6 +529,7 @@ class TypeAgentRuntime:
                 "code": "llm_quota",
                 "error": refusal["implied"],
                 "quota": refusal["quota"],
+                "next_step": refusal["next_step"],
             }
         # The planner's prompt is built inside GoalPlanner; a rough estimate is
         # all the settlement needs when the provider reports no usage.
@@ -835,6 +844,7 @@ class TypeAgentRuntime:
                         "code": "llm_quota",
                         "error": refusal["implied"],
                         "quota": refusal["quota"],
+                        "next_step": refusal["next_step"],
                     }
             custom_result = await self._execute_custom_executor(
                 normalized_name,
@@ -1140,6 +1150,7 @@ class TypeAgentRuntime:
                 "code": "llm_quota",
                 "error": workflow_refusal["implied"],
                 "quota": workflow_refusal["quota"],
+                "next_step": workflow_refusal["next_step"],
             }
         owner, repo = self._extract_owner_repo(params)
         days = int(params.get("days", 30))
@@ -1302,6 +1313,7 @@ class TypeAgentRuntime:
                 "code": "llm_quota",
                 "error": web3_refusal["implied"],
                 "quota": web3_refusal["quota"],
+                "next_step": web3_refusal["next_step"],
             }
         client = GitHubClient(token=github_token)
         orch = ContributionOrchestrator(github_client=client)
@@ -2029,13 +2041,20 @@ class TypeAgentRuntime:
                 snap = quota_gate.snapshot()
             except Exception:  # pragma: no cover - never block the refusal
                 snap = None
-            from app.backend.llm_quota import refusal_message
+            from app.backend.llm_quota import refusal_message, SETTINGS_PATH
 
             yield {
                 "type": "error",
                 "code": "llm_quota",
                 "message": refusal_message(snap),
                 "quota": snap,
+                # Where to get more tokens. The chat panel turns this into a
+                # real button instead of leaving the user with prose only.
+                "next_step": {
+                    "action": "configure_own_key",
+                    "path": SETTINGS_PATH,
+                    "fields": ["API 地址", "模型名称", "API Key"],
+                },
             }
             return
 

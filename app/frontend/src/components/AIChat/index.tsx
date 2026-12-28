@@ -1,4 +1,5 @@
 import { useEffect, useState, useRef, useCallback, useMemo } from "react";
+import { useNavigate } from "react-router-dom";
 import {
   Card,
   Input,
@@ -7,6 +8,7 @@ import {
   Tooltip,
   Popconfirm,
   message,
+  Alert,
 } from "antd";
 import {
   SendOutlined,
@@ -94,6 +96,11 @@ export default function AIChat({ agentId = "default", onExecuteSkill }: AIChatPr
   const [filteredSkills, setFilteredSkills] = useState<AgentSkill[]>([]);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [availableSkills, setAvailableSkills] = useState<AgentSkill[]>([]);
+  // Set when the backend refuses for a spent free allowance (code="llm_quota"),
+  // so the input area can offer the actual next step (own key on /settings)
+  // instead of leaving the user with a warning message only.
+  const [quotaSpent, setQuotaSpent] = useState<{ path: string; message: string } | null>(null);
+  const navigate = useNavigate();
 
   const SLASH_COMMANDS = useMemo(() => [...BASE_COMMANDS, ...generateDynamicCommands(availableSkills)], [availableSkills]);
 
@@ -486,6 +493,12 @@ export default function AIChat({ agentId = "default", onExecuteSkill }: AIChatPr
           if (ev.type === "error") {
             // Endpoint-level refusals (e.g. the monthly free allowance is spent)
             // must be shown in the reply, not silently dropped.
+            if (ev.code === "llm_quota") {
+              setQuotaSpent({
+                path: ev.next_step?.path || "/settings",
+                message: ev.message || "本月的免费平台额度已用完",
+              });
+            }
             return { text: `⚠️ ${ev.message || ev.error || "请求失败"}`, steps };
           }
           if (ev.type === "tool_use") {
@@ -531,6 +544,9 @@ export default function AIChat({ agentId = "default", onExecuteSkill }: AIChatPr
             setMessages(prev => prev.map(m => m.timestamp === assistantTimestamp ? updated : m));
           }
           if (text) {
+            // A served reply means the platform allowance (or the user's own
+            // key) worked this time; drop a stale "spent" notice.
+            setQuotaSpent(null);
             await chatStore.add({ ...aiMessage, content: text, steps: steps.length ? steps : undefined });
           }
         } catch (error: any) {
@@ -561,7 +577,14 @@ export default function AIChat({ agentId = "default", onExecuteSkill }: AIChatPr
         }
       }
     } catch (error) {
-      message.error("发送失败: " + String(error));
+      const text = String(error);
+      // The JSON fallback surfaces the refusal as `HTTP 429: {"detail": ...}`;
+      // treat it the same as the stream's llm_quota event so the user still
+      // gets the "add your own key" action.
+      if (text.includes("HTTP 429") && text.includes("免费平台额度已用完")) {
+        setQuotaSpent({ path: "/settings", message: "本月的免费平台额度已用完" });
+      }
+      message.error("发送失败: " + text);
     } finally {
       setLoading(false);
       await loadSessions();
@@ -636,6 +659,25 @@ export default function AIChat({ agentId = "default", onExecuteSkill }: AIChatPr
 
           {/* Input area */}
           <div className="ai-chat-inputwrap">
+            {quotaSpent && (
+              <Alert
+                type="warning"
+                showIcon
+                className="ai-chat-quota-alert"
+                message="本月免费额度已用完"
+                description="你可以继续用：在设置里填入自己的 OpenAI 兼容 API Key（地址 + 模型名 + Key），之后的请求直连你的服务商，本平台不再扣额度；也可以等下个月 1 号额度自动恢复。"
+                action={
+                  <Button
+                    type="primary"
+                    size="small"
+                    icon={<SettingOutlined />}
+                    onClick={() => navigate(quotaSpent.path)}
+                  >
+                    去设置页填自己的 Key
+                  </Button>
+                }
+              />
+            )}
             <AutocompleteDropdown
               visible={showAutocomplete}
               type={autocompleteType}

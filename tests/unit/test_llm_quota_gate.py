@@ -90,8 +90,20 @@ def test_exhausted_allowance_refuses_before_calling_the_agent(runtime):
             "message": llm_quota.refusal_message({"granted": 10, "used": 10}),
             "quota": {"granted": 10, "used": 10, "remaining": 0,
                       "exhausted": True, "percent_used": 100.0},
+            # The chat panel renders its "add your own key" button from this.
+            "next_step": {
+                "action": "configure_own_key",
+                "path": llm_quota.SETTINGS_PATH,
+                "fields": ["API 地址", "模型名称", "API Key"],
+            },
         }
     ]
+    refusal = events[0]["message"]
+    # The refusal must name both ways out, not just say "quota exhausted".
+    assert "设置 → 模型" in refusal and "API Key" in refusal
+    assert "下个月 1 号" in refusal
+    assert llm_quota.is_quota_refusal("llm_quota", refusal)
+    assert "免费平台额度已用完" in refusal
 
 
 @pytest.mark.unit

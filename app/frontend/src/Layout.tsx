@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Outlet, Link, useLocation } from "react-router-dom";
+import { Outlet, Link, useLocation, useNavigate } from "react-router-dom";
 import { Avatar, Dropdown, Button } from "antd";
 import { GithubLogo, House, SquaresFour, BookOpen, GearSix, SignIn, SignOut, Robot, Sparkle, ShieldCheck } from "@phosphor-icons/react";
 import { useConfig } from "./config";
@@ -27,6 +27,7 @@ function currentKey(pathname: string): string {
 
 export default function MainLayout() {
   const location = useLocation();
+  const nav = useNavigate();
   const { config } = useConfig();
   const { authenticated, user, logout } = useAuth();
   const [loginOpen, setLoginOpen] = useState(false);
@@ -107,12 +108,14 @@ export default function MainLayout() {
                   items: [
                     { key: "who", label: user.display_name || user.username, icon: <Robot size={16} />, disabled: true },
                     { type: "divider" as const },
+                    { key: "settings", label: "设置（含每月额度 / 自己的 API Key）", icon: <GearSix size={16} /> },
                     { key: "logout", label: "退出登录", icon: <SignOut size={16} />, danger: true },
                     { key: "logout-revoke", label: "退出并撤销 GitHub 授权", icon: <SignOut size={16} />, danger: true },
                   ],
                   onClick: ({ key }) => {
                     if (key === "logout") logout();
                     else if (key === "logout-revoke") logout(true);
+                    else if (key === "settings") nav(`/settings#llm`);
                   },
                 }}
               >

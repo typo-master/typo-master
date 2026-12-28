@@ -363,15 +363,20 @@ def run_in_process(grant: int = 10_000_000) -> Result:
     resp = stream("这条应该被 SSE 拒绝")
     events = _sse_events(resp.text) if resp.status_code == 200 else []
     errs = [e for e in events if e.get("type") == "error"]
+    # The refusal must carry the way out: the settings path and the key fields,
+    # so the chat panel can render a real "add your own key" button.
+    step = (errs[0].get("next_step") if errs else None) or {}
     refusal_ok = (
         bool(errs)
         and errs[0].get("code") == "llm_quota"
         and EXHAUSTED_NEEDLE in errs[0].get("message", "")
+        and step.get("path") == "/settings"
+        and "API Key" in step.get("fields", [])
     )
     result.add(
         4, "额度耗尽时 SSE 返回可读拒绝", refusal_ok and stub.calls == calls_before,
         f"status={resp.status_code} code={errs and errs[0].get('code')} "
-        f"model_calls={stub.calls - calls_before}",
+        f"next_step={step.get('path')} model_calls={stub.calls - calls_before}",
     )
 
     resp = client.post(

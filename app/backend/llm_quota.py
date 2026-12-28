@@ -71,18 +71,35 @@ def allows(snap: Dict[str, Any]) -> bool:
     return int(snap.get("remaining") or 0) > 0
 
 
+# Where the product's own pages live. The refusal is the one place a user in
+# the chat panel learns *how* to get more tokens, so it names the page and the
+# three fields instead of saying "go configure something somewhere". The
+# frontend uses the same path (``SETTINGS_PATH`` in AIChat) to render a
+# one-click button next to the message.
+SETTINGS_PATH = "/settings"
+
+
 def refusal_message(snap: Dict[str, Any] | None) -> str:
     """A readable refusal that tells the user exactly what to do next."""
+    usage = ""
     if snap:
-        return (
-            f"本月的免费平台额度已用完（赠送 {snap['granted']:,} tokens，"
-            f"已用 {snap['used']:,}）。下个月 1 号自动恢复；"
-            "现在想在设置里填入你自己的 API Key 即可继续使用（自带 Key 不计平台额度）。"
+        usage = (
+            f"（本月赠送 {snap['granted']:,} tokens，已用 {snap['used']:,}）"
         )
     return (
-        "本月的免费平台额度已用完。下个月 1 号自动恢复；"
-        "现在想在设置里填入你自己的 API Key 即可继续使用（自带 Key 不计平台额度）。"
+        f"本月的免费平台额度已用完{usage}。有两个办法继续用：\n"
+        f"① 现在就能用：打开「设置 → 模型」，把「API 地址」「模型名称」「API Key」"
+        f"换成你自己的 OpenAI 兼容服务（例如 https://api.openai.com/v1 + 你的 Key），"
+        f"保存后对话请求直连你的服务商，本平台不扣额度、不计费；\n"
+        f"② 等下个月 1 号：免费额度自动恢复，无需任何操作。"
     )
+
+
+# True when the text is the allowance refusal, so a UI can render the
+# "configure your own key" action without string-matching prose elsewhere.
+def is_quota_refusal(code: Optional[str], message: str) -> bool:
+    """Whether a failure is the spent-allowance refusal (not a generic error)."""
+    return code == "llm_quota" or "免费平台额度已用完" in (message or "")
 
 
 def build_gate(credential: Any, storage: Any, user_id: Optional[str]) -> Optional["StorageQuota"]:
@@ -139,7 +156,9 @@ __all__ = [
     "default_grant",
     "next_period",
     "quota_period",
+    "is_quota_refusal",
     "refusal_message",
+    "SETTINGS_PATH",
     "snapshot",
     "build_gate",
     "StorageQuota",

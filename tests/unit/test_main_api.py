@@ -416,6 +416,37 @@ class TestLlmQuotaEndpoint:
         data = client.get("/api/v1/llm/usage?monthly=false").json()
         assert data["period"] == "all"
         assert data["quota"] is None
+        assert data["quota_state"] == "month_view_only"
+
+    def test_usage_states_the_allowance_and_the_next_step(self, client):
+        """Frontends render "spent → add your own key" from these fields alone,
+        so this endpoint is the single source of the guidance."""
+        from app.backend import main as main_module
+
+        client.post("/api/v1/conversations")
+        data = client.get("/api/v1/llm/usage").json()
+        assert data["quota_state"] == "available"
+        assert data["next_step"] == {
+            "action": "configure_own_key",
+            "path": "/settings",
+            "fields": ["API 地址", "模型名称", "API Key"],
+            "resets_on": "每月 1 号",
+            "monthly_grant": 10_000_000,
+        }
+
+    def test_usage_reports_exhausted_once_the_allowance_is_spent(self, client):
+        from app.backend import main as main_module
+
+        client.post("/api/v1/conversations")
+        # The first view creates the month's ledger row (grant, used=0).
+        client.get("/api/v1/llm/usage")
+        rows = list(main_module._storage.quota.values())
+        assert rows, "a ledger row must exist for the user"
+        rows[0][0] = rows[0][1]  # granted := used → exhausted
+        data = client.get("/api/v1/llm/usage").json()
+        assert data["quota"]["exhausted"] is True
+        assert data["quota_state"] == "exhausted"
+        assert data["next_step"]["path"] == "/settings"
 
 
 @pytest.mark.unit

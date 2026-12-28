@@ -321,3 +321,31 @@ class TestWhichRequestsAreGated:
         ledger = TestStorageQuotaAdapter._Ledger(granted=5, used=5)
         gate = llm_quota.build_gate(self._credential("platform"), ledger, "u1")
         assert gate.reserve() is False
+
+
+@pytest.mark.unit
+class TestGetMoreTokensGuidance:
+    """Past the allowance the user must be told *how* to get more tokens, not
+    just that they ran out: the refusal and /llm/usage both carry the path."""
+
+    def test_refusal_names_the_page_and_the_three_fields(self):
+        text = llm_quota.refusal_message({"granted": 10_000_000, "used": 10_000_000})
+        assert "免费平台额度已用完" in text
+        assert "设置 → 模型" in text
+        for field in ("API 地址", "模型名称", "API Key"):
+            assert field in text, field
+        assert "下个月 1 号" in text
+        assert f"{10_000_000:,}" in text  # the grant is stated, not implied
+
+    def test_refusal_without_a_snapshot_still_gives_both_ways_out(self):
+        text = llm_quota.refusal_message(None)
+        assert "API Key" in text and "下个月 1 号" in text
+
+    def test_settings_path_matches_the_product_route(self):
+        # The chat button navigates to this; /settings is the real route.
+        assert llm_quota.SETTINGS_PATH == "/settings"
+
+    def test_is_quota_refusal_recognises_code_or_prose(self):
+        assert llm_quota.is_quota_refusal("llm_quota", "")
+        assert llm_quota.is_quota_refusal(None, "本月的免费平台额度已用完")
+        assert not llm_quota.is_quota_refusal(None, "model timed out")

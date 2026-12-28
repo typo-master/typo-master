@@ -832,21 +832,37 @@ async def llm_usage(
         _storage.llm_usage_summary, current_user["user_id"], since
     )
     platform = PlatformLLMConfig.from_env()
+    from app.backend import llm_quota
+
     # The free allowance is monthly, so it is only meaningful for the month view.
     quota = None
     if monthly:
-        from app.backend import llm_quota
-
         quota = await asyncio.to_thread(
             llm_quota.StorageQuota(_storage, current_user["user_id"]).snapshot
         )
+    if quota is None:
+        quota_state = "month_view_only"
+    else:
+        quota_state = "exhausted" if quota.get("exhausted") else "available"
     return {
         "authenticated": True,
         "period": "month" if monthly else "all",
         "usage": usage,
         "quota": quota,
+        # A machine-readable state so the chat panel and the settings page
+        # both render "spent → add your own key" without parsing prose.
+        "quota_state": quota_state,
         "platform_llm_enabled": platform.configured,
         "pricing": platform.pricing,
+        # The next step once the free allowance is spent: which page, which
+        # fields, and when the grant comes back. Single source for the UI.
+        "next_step": {
+            "action": "configure_own_key",
+            "path": llm_quota.SETTINGS_PATH,
+            "fields": ["API 地址", "模型名称", "API Key"],
+            "resets_on": "每月 1 号",
+            "monthly_grant": llm_quota.default_grant(),
+        },
     }
 
 

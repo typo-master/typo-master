@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react";
+import { useLocation } from "react-router-dom";
 import { useAuth } from "../contexts/AuthContext";
 import {
   Card,
@@ -126,6 +127,12 @@ export default function SettingsPage() {
   const [showApiKey, setShowApiKey] = useState(false);
   const [showGithubToken, setShowGithubToken] = useState(false);
   const [activeTab, setActiveTab] = useState("llm");
+  // /settings#llm is how the chat panel's "add your own key" button lands on
+  // the model tab instead of whatever tab was left open.
+  const location = useLocation();
+  useEffect(() => {
+    if (location.hash === "#llm") setActiveTab("llm");
+  }, [location.hash]);
   const [permissions, setPermissions] = useState<Record<string, boolean>>({});
   const [permissionGroups, setPermissionGroups] = useState<Record<string, string[]>>({});
 
@@ -330,6 +337,16 @@ export default function SettingsPage() {
                         ? "本月免费额度已用完，下个月 1 号恢复；现在可填入你自己的 API Key 继续使用。"
                         : "免费额度每月 1 号重置；填入你自己的 API Key 则不计平台额度。"}
                     </Text>
+                    {llmUsage.quota.exhausted && (
+                      <Button
+                        type="primary"
+                        size="small"
+                        icon={<KeyOutlined />}
+                        onClick={() => llmForm.scrollToField("apiKey", { block: "center" })}
+                      >
+                        填入自己的 API Key
+                      </Button>
+                    )}
                   </Space>
                 ) : (
                   <Text type="secondary">
