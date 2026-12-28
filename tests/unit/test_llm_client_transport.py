@@ -170,9 +170,7 @@ def test_an_empty_openai_key_falls_through_to_the_platform(monkeypatch, tmp_path
     monkeypatch.setenv("TYPOMASTER_PLATFORM_LLM_BASE_URL", "https://claude-api.example.org/v1")
     monkeypatch.setenv("TYPOMASTER_PLATFORM_LLM_API_KEY", "sk-platform-only")
     monkeypatch.setenv("TYPOMASTER_PLATFORM_LLM_MODEL", "deepseek-v4.1-flash")
-    monkeypatch.setattr(
-        "src.agent_framework.llm_client._project_llm_config", lambda *a, **k: {}
-    )
+    _patch_file_lookup(monkeypatch)
     client = OpenAICompatibleResponsesClient.from_env()
     assert client.is_enabled
     assert client.config.api_key == "sk-platform-only"
@@ -193,19 +191,27 @@ def _isolate(monkeypatch):
     only what this test sets remains visible, so the assertion is about the
     code under test rather than about the developer's machine.
     """
+    _patch_file_lookup(monkeypatch)
+    for key in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL"):
+        monkeypatch.delenv(key, raising=False)
+
+
+def _patch_file_lookup(monkeypatch):
+    """Silence config.yml for every copy of this module in play (auto-restored).
+
+    ``from_env`` reads the globals of whichever copy defined it, and the
+    suite re-imports ``src.agent_framework.*`` between tests, so patch both
+    ``sys.modules`` and that copy. (Same reason as :func:`_isolate`, which
+    cannot help here because it also drops the env this test needs.)
+    """
     import src.agent_framework.llm_client as m
 
     monkeypatch.setattr(m, "_project_llm_config", lambda *a, **k: {})
-    # The class method may have been defined by another copy of this module
-    # (a test can load it twice under different names); silence the globals
-    # of the copy actually in use as well.
     monkeypatch.setitem(
         OpenAICompatibleResponsesClient.from_env.__func__.__globals__,
         "_project_llm_config",
         lambda *a, **k: {},
     )
-    for key in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL"):
-        monkeypatch.delenv(key, raising=False)
 
 
 def _clear_llm_env(monkeypatch):
