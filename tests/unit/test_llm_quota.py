@@ -72,8 +72,10 @@ class TestSnapshot:
 
 @pytest.mark.unit
 class TestDefaultGrant:
-    def test_default_grant_is_a_positive_number(self, monkeypatch):
+    def test_default_grant_is_ten_million_tokens(self, monkeypatch):
+        """The gift is a real trial (10M ≈ a thousand chat turns), not a sampler."""
         monkeypatch.delenv("TYPOMASTER_FREE_MONTHLY_TOKENS", raising=False)
+        assert llm_quota.DEFAULT_FREE_TOKENS == 10_000_000
         assert llm_quota.default_grant() == llm_quota.DEFAULT_FREE_TOKENS > 0
 
     def test_env_overrides_and_rejects_garbage(self, monkeypatch):

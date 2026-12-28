@@ -13,10 +13,14 @@ import os
 from datetime import datetime
 from typing import Any, Dict, Optional
 
-# 1,000,000 tokens is a generous trial of deepseek-v4.1-flash: tens of
-# conversations, not an unlimited free proxy. Operators can raise it with
-# TYPOMASTER_FREE_MONTHLY_TOKENS without a code change.
-DEFAULT_FREE_TOKENS = 1_000_000
+# 10,000,000 tokens is a real trial of deepseek-v4.1-flash, not a sampler:
+# a live chat turn measures ~4–9k tokens (the SDK prompt carries the agent's
+# tool schemas and instructions), so this is on the order of a thousand
+# substantive turns — enough to try every product capability before the
+# allowance runs out and the user is pointed at bring-your-own-key. Operators
+# can raise or lower it with TYPOMASTER_FREE_MONTHLY_TOKENS without a code
+# change; existing monthly ledgers keep the grant they were created with.
+DEFAULT_FREE_TOKENS = 10_000_000
 
 
 def default_grant() -> int:

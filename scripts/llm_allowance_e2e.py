@@ -293,7 +293,7 @@ def _import_backend():
     return TestClient(main_module.app), ledger, stub, main_module, stream_module
 
 
-def run_in_process(grant: int = 1_000_000) -> Result:
+def run_in_process(grant: int = 10_000_000) -> Result:
     os.environ["TYPOMASTER_FREE_MONTHLY_TOKENS"] = str(grant)
     with _logs_to_stderr_during_import():
         client, ledger, stub, main_module, stream_module = _import_backend()
@@ -658,7 +658,7 @@ def _reset_root_logging() -> None:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Free platform-token allowance, end to end.")
     parser.add_argument("--json", action="store_true", help="machine-readable output")
-    parser.add_argument("--grant", type=int, default=1_000_000,
+    parser.add_argument("--grant", type=int, default=10_000_000,
                         help="monthly free allowance for the in-process run")
     parser.add_argument("--base-url", default="", help="run against a live instance")
     args = parser.parse_args(argv)
