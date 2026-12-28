@@ -157,6 +157,28 @@ def test_from_env_environment_still_wins_over_the_file(tmp_path, monkeypatch):
     assert client.config.model == "env-model"
 
 
+def test_an_empty_openai_key_falls_through_to_the_platform(monkeypatch, tmp_path):
+    """A shipped ``OPENAI_API_KEY=`` must not blank out the platform gateway.
+
+    ``typomaster.env`` carries that empty line (plus an unreachable
+    ``OPENAI_BASE_URL``), and production answered "LLM client is not
+    configured" on 2026-12-29 although ``TYPOMASTER_PLATFORM_LLM_API_KEY``
+    was set. An empty value now counts as "not set".
+    """
+    _clear_llm_env(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+    monkeypatch.setenv("TYPOMASTER_PLATFORM_LLM_BASE_URL", "https://claude-api.example.org/v1")
+    monkeypatch.setenv("TYPOMASTER_PLATFORM_LLM_API_KEY", "sk-platform-only")
+    monkeypatch.setenv("TYPOMASTER_PLATFORM_LLM_MODEL", "deepseek-v4.1-flash")
+    monkeypatch.setattr(
+        "src.agent_framework.llm_client._project_llm_config", lambda *a, **k: {}
+    )
+    client = OpenAICompatibleResponsesClient.from_env()
+    assert client.is_enabled
+    assert client.config.api_key == "sk-platform-only"
+    assert client.config.base_url == "https://claude-api.example.org/v1"
+
+
 def test_missing_config_file_is_not_an_error(tmp_path):
     with patch("os.getcwd", return_value=str(tmp_path)):
         assert _project_llm_config(repo_root=tmp_path) == {}

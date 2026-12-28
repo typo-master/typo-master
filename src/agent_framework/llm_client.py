@@ -171,17 +171,25 @@ class OpenAICompatibleResponsesClient:
         timeout = float(llm_config.get("timeout", 30))
         max_output_tokens = int(llm_config.get("max_output_tokens", 300))
 
-        # Environment variables override config file
-        if "OPENAI_API_KEY" in os.environ:
-            api_key = os.environ["OPENAI_API_KEY"]
+        # Environment variables override config file. Empty values do not:
+        # ``typomaster.env`` ships ``OPENAI_API_KEY=`` (and an unreachable
+        # ``OPENAI_BASE_URL=http://127.0.0.1:19080``) as leftovers, and taking
+        # those verbatim blanked the platform key this call is meant to use
+        # (production, 2026-12-29: "LLM client is not configured" on a host
+        # that does have one).
+        api_env = os.environ.get("OPENAI_API_KEY", "").strip()
+        if api_env:
+            api_key = api_env
             logger.debug("Using OPENAI_API_KEY from environment variable")
 
-        if "OPENAI_BASE_URL" in os.environ:
-            base_url = os.environ["OPENAI_BASE_URL"]
+        base_env = os.environ.get("OPENAI_BASE_URL", "").strip()
+        if base_env:
+            base_url = base_env
             logger.debug("Using OPENAI_BASE_URL from environment variable")
 
-        if "OPENAI_MODEL" in os.environ:
-            model = os.environ["OPENAI_MODEL"]
+        model_env = os.environ.get("OPENAI_MODEL", "").strip()
+        if model_env:
+            model = model_env
             logger.debug("Using OPENAI_MODEL from environment variable")
 
         if "OPENAI_TIMEOUT" in os.environ:
