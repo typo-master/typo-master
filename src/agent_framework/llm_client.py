@@ -7,8 +7,10 @@ Responses APIs (including self-hosted compatible gateways).
 Priority: Environment Variables > Config File > Defaults
 """
 
+import json
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 import requests
@@ -16,6 +18,34 @@ import requests
 from .logger import get_logger
 
 logger = get_logger(__name__)
+
+
+def _project_llm_config(repo_root: Optional[Path] = None) -> Dict[str, Any]:
+    """Read ``config.yml`` for the ``from_env`` fallback, shaped like ``from_config`` input.
+
+    Search order mirrors the product runtime: the working directory first (so
+    a service started inside its deployment dir picks up its own file), then
+    the repository root this package lives in. A missing or broken file is
+    not an error — ``from_config`` then falls back to environment variables.
+    The return value is ``{"llm": {...}}`` (the whole-config shape), because
+    ``from_config`` reads ``config["llm"]``. ``repo_root`` is injectable so a
+    test can run without the checkout's own config.yml in reach.
+    """
+    root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[2]
+    for path in (Path.cwd() / "config.yml", root / "config.yml"):
+        try:
+            if not path.is_file():
+                continue
+            import yaml
+
+            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        except Exception as exc:  # noqa: BLE001 - a bad file must not break startup
+            logger.warning(f"Ignoring unreadable {path}: {exc}")
+            continue
+        section = data.get("llm") if isinstance(data, dict) else None
+        if isinstance(section, dict):
+            return {"llm": section}
+    return {}
 
 
 @dataclass
@@ -39,8 +69,45 @@ class OpenAICompatibleResponsesClient:
 
     @classmethod
     def from_env(cls) -> "OpenAICompatibleResponsesClient":
-        """Build client configuration from environment variables (legacy)."""
-        return cls.from_config({})
+        """Build client configuration from the environment *and* config.yml.
+
+        Environment variables still win (``from_config`` applies them over
+        the file). The file fallback matters: ``config.yml`` documents itself
+        as the place to put the endpoint/key, but CLI callers used to get
+        ``from_config({})`` and reported "LLM is not configured" on a machine
+        that was in fact configured (``llm-check``, 2026-12-28).
+        """
+        return cls.from_config(_project_llm_config())
+
+    @classmethod
+    def from_request_config(cls, request_config: Dict[str, Any]) -> "OpenAICompatibleResponsesClient":
+        """Build a client from user-supplied, per-request settings.
+
+        Request settings deliberately do not consult environment variables: a
+        user-configured key must be the key used for that request. The caller
+        should never persist or log the supplied dictionary.
+        """
+        values = request_config if isinstance(request_config, dict) else {}
+        api_key = str(values.get("api_key") or "").strip()
+        base_url = str(values.get("base_url") or "https://api.openai.com").strip()
+        model = str(values.get("model") or "gpt-5.4").strip()
+        try:
+            timeout = max(1.0, min(float(values.get("timeout", 30)), 300.0))
+        except (TypeError, ValueError):
+            timeout = 30.0
+        try:
+            max_output_tokens = max(1, min(int(values.get("max_output_tokens", 300)), 10000))
+        except (TypeError, ValueError):
+            max_output_tokens = 300
+        enabled = bool(values.get("enabled", bool(api_key))) and bool(api_key)
+        return cls(LLMClientConfig(
+            enabled=enabled,
+            base_url=base_url,
+            api_key=api_key,
+            model=model,
+            timeout=timeout,
+            max_output_tokens=max_output_tokens,
+        ))
 
     @classmethod
     def from_config(cls, config: Dict[str, Any]) -> "OpenAICompatibleResponsesClient":
@@ -115,7 +182,9 @@ class OpenAICompatibleResponsesClient:
         )
 
     def _chat_completions_url(self) -> str:
-        return f"{self.config.base_url.rstrip('/')}/v1/chat/completions"
+        base_url = self.config.base_url.rstrip("/")
+        api_root = base_url if base_url.endswith("/v1") else f"{base_url}/v1"
+        return f"{api_root}/chat/completions"
 
     def generate_text(
         self,
@@ -176,10 +245,23 @@ class OpenAICompatibleResponsesClient:
             data = response.json()
             output_text = self.extract_output_text(data)
             if not output_text:
+                # Point the operator at *why*: a reasoning model that ran out
+                # of budget mid-thought is healthy, it just needs more room.
+                finish_reason = ""
+                choices = data.get("choices")
+                if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                    finish_reason = str(choices[0].get("finish_reason") or "")
+                reason = ""
+                if finish_reason == "length":
+                    reason = (
+                        "; the model hit the token budget before producing text "
+                        f"(max_tokens={payload['max_tokens']}) — raise max_output_tokens"
+                    )
                 return {
                     "success": False,
-                    "error": "No text output found in response",
+                    "error": "No text output found in response" + reason,
                     "raw": data,
+                    "finish_reason": finish_reason,
                 }
 
             return {
@@ -201,11 +283,16 @@ class OpenAICompatibleResponsesClient:
 
     def health_check(self) -> Dict[str, Any]:
         """Simple connectivity + auth + model health check."""
+        # Reasoning models (deepseek-v4.1-flash among them) spend the first
+        # tokens on ``reasoning_content`` and only then write ``content``. At
+        # the old 10-token budget they hit ``finish_reason=length`` before any
+        # visible text existed, so a perfectly healthy endpoint reported "No
+        # text output found in response". 128 leaves room for the reasoning.
         result = self.generate_text(
             system_prompt="You are a health check assistant.",
             user_prompt="Reply with exactly: OK",
             temperature=0.0,
-            max_output_tokens=10,
+            max_output_tokens=128,
         )
 
         if not result.get("success"):
@@ -348,6 +435,103 @@ JSON:"""
 
         content = result.get("text", "").strip()
         return self._parse_json_response(content, self._default_issue_analysis())
+
+    def generate_issue_fix_plan(
+        self,
+        title: str,
+        body: str,
+        labels: list,
+        repository_context: str,
+    ) -> dict:
+        """Generate a machine-readable, bounded Issue fix plan.
+
+        The caller is responsible for validating paths and running only an
+        allow-listed test command.  This method intentionally returns data,
+        never executable instructions.
+        """
+        system_prompt = """You are a cautious open-source contributor. Return valid JSON only.
+Create the smallest safe fix for the GitHub issue using only files shown in the repository context.
+Do not invent files or claim tests passed. Each file entry must contain a relative path,
+operation (modify or add), and complete UTF-8 file content. Never include secrets.
+The tests_to_run entries must be simple commands from this allow-list only:
+pytest, python -m pytest, npm test, npm run test, go test, cargo test.
+JSON schema:
+{"summary": string, "files": [{"path": string, "operation": "modify"|"add", "content": string}],
+ "tests_to_run": [string], "risk": "low"|"medium"|"high", "confidence": number}"""
+        user_prompt = f"""GitHub Issue
+Title: {title}
+Body: {body}
+Labels: {', '.join(labels)}
+
+Repository context:
+{repository_context}
+
+Return the smallest complete plan as JSON."""
+        result = self.generate_text(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            temperature=0.1,
+            max_output_tokens=min(self.config.max_output_tokens, 12000),
+        )
+        if not result.get("success"):
+            return {"success": False, "error": "LLM fix planning failed"}
+        try:
+            import json
+            text = str(result.get("text", "")).strip()
+            if text.startswith("```"):
+                text = text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+            parsed = json.loads(text)
+        except (ValueError, TypeError, IndexError):
+            return {"success": False, "error": "LLM returned invalid fix plan"}
+        if not isinstance(parsed, dict):
+            return {"success": False, "error": "LLM returned invalid fix plan"}
+        return {"success": True, "plan": parsed}
+
+    def generate_goal_strategy(self, goal: str, limit: int = 5, min_stars: int = 0) -> dict:
+        """Turn a natural-language goal into bounded GitHub search metadata.
+
+        This method deliberately produces data only.  Search queries are later
+        validated and used by ``GoalPlanner``; no model-provided command is
+        accepted here.
+        """
+        system_prompt = """You are a GitHub research planner. Return valid JSON only.
+Decompose the user's goal into up to 4 independent research subgoals for finding
+repositories, open issues, and pull requests. Use concise GitHub search terms,
+not URLs, shell commands, credentials, or executable instructions.
+Schema:
+{"summary": string, "subgoals": [{"name": string, "intent": "security"|"bug"|"contribution"|"general", "repository_queries": [string], "issue_queries": [string], "pr_queries": [string], "priority": number}], "keywords": [string], "constraints": [string], "steps": [string]}"""
+        user_prompt = f"Goal: {goal}\nMaximum repositories: {limit}\nMinimum stars: {min_stars}\nReturn JSON only."
+        result = self.generate_text(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            temperature=0.1,
+            max_output_tokens=min(self.config.max_output_tokens, 4000),
+        )
+        if not result.get("success"):
+            return {"success": False, "error": "LLM goal planning failed"}
+        try:
+            text = str(result.get("text", "")).strip()
+            if text.startswith("```"):
+                text = text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+            parsed = json.loads(text)
+        except (ValueError, TypeError, IndexError):
+            return {"success": False, "error": "LLM returned invalid goal strategy"}
+        if not isinstance(parsed, dict):
+            return {"success": False, "error": "LLM returned invalid goal strategy"}
+        # A model must never be able to echo the credential supplied to this
+        # request into a persisted/displayed planning result.
+        secret = str(self.config.api_key or "")
+        if secret:
+            def redact(value):
+                if isinstance(value, str):
+                    return value.replace(secret, "[REDACTED]")
+                if isinstance(value, list):
+                    return [redact(item) for item in value]
+                if isinstance(value, dict):
+                    return {key: redact(item) for key, item in value.items()}
+                return value
+            parsed = redact(parsed)
+        return {"success": True, "strategy": parsed}
 
     async def generate_strategy(
         self,
