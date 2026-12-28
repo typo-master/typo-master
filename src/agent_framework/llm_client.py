@@ -12,6 +12,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional
+from urllib.parse import urlparse
 
 import requests
 
@@ -46,6 +47,15 @@ def _project_llm_config(repo_root: Optional[Path] = None) -> Dict[str, Any]:
         if isinstance(section, dict):
             return {"llm": section}
     return {}
+
+
+def _is_loopback(url: str) -> bool:
+    """Whether ``url`` addresses this machine (and so only works if local)."""
+    try:
+        host = urlparse(url if "://" in url else "http://" + url).hostname or ""
+    except ValueError:
+        return False
+    return host in {"localhost", "127.0.0.1", "::1"} or host.startswith("127.")
 
 
 def _platform_llm_config_section() -> Dict[str, Any]:
@@ -120,7 +130,24 @@ class OpenAICompatibleResponsesClient:
         still override the mapped values, so an operator's explicit choice
         is never silently replaced.
         """
-        return cls.from_config(_project_llm_config() or _platform_llm_config_section())
+        section = _project_llm_config()
+        if section:
+            return cls.from_config(section)
+        platform = _platform_llm_config_section()
+        if not platform:
+            return cls.from_config({})
+        client = cls.from_config(platform)
+        # A stale endpoint in the environment must not defeat the fallback:
+        # ``typomaster.env`` ships ``OPENAI_BASE_URL=http://127.0.0.1:19080``
+        # (plus an empty key) while no gateway runs on that port, so the
+        # platform key went to a refused loopback address (production,
+        # 2026-12-29: enabled=True but "Connection refused"). Two loopback
+        # endpoints mean a local gateway is genuinely in use — keep it.
+        env_base = os.environ.get("OPENAI_BASE_URL", "").strip()
+        platform_base = platform["llm"]["base_url"]
+        if env_base and _is_loopback(env_base) and not _is_loopback(platform_base):
+            client.config.base_url = platform_base
+        return client
 
 
     @classmethod

@@ -177,6 +177,37 @@ def test_an_empty_openai_key_falls_through_to_the_platform(monkeypatch, tmp_path
     assert client.config.base_url == "https://claude-api.example.org/v1"
 
 
+def test_a_dead_loopback_openai_url_does_not_beat_the_platform(monkeypatch):
+    """``OPENAI_BASE_URL=http://127.0.0.1:19080`` is a leftover, not a choice.
+
+    Production had it in ``typomaster.env`` while no gateway ran there, so the
+    platform key went to a refused port. A loopback OPENAI base is ignored
+    when the platform's own base is remote (the real gateway).
+    """
+    _clear_llm_env(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-should-not-be-used")
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:19080")
+    monkeypatch.setenv("TYPOMASTER_PLATFORM_LLM_BASE_URL", "https://claude-api.example.org/v1")
+    monkeypatch.setenv("TYPOMASTER_PLATFORM_LLM_API_KEY", "sk-platform-only")
+    monkeypatch.setenv("TYPOMASTER_PLATFORM_LLM_MODEL", "deepseek-v4.1-flash")
+    _patch_file_lookup(monkeypatch)
+    client = OpenAICompatibleResponsesClient.from_env()
+    assert client.config.base_url == "https://claude-api.example.org/v1"
+    assert client.config.api_key == "sk-should-not-be-used"  # explicit key still wins
+
+
+def test_a_local_platform_gateway_still_wins_over_a_local_openai_url(monkeypatch):
+    """Two loopback endpoints mean the operator is running a local gateway."""
+    _clear_llm_env(monkeypatch)
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:19080")
+    monkeypatch.setenv("TYPOMASTER_PLATFORM_LLM_BASE_URL", "http://127.0.0.1:19081/v1")
+    monkeypatch.setenv("TYPOMASTER_PLATFORM_LLM_API_KEY", "sk-platform-only")
+    monkeypatch.setenv("TYPOMASTER_PLATFORM_LLM_MODEL", "deepseek-v4.1-flash")
+    _patch_file_lookup(monkeypatch)
+    client = OpenAICompatibleResponsesClient.from_env()
+    assert client.config.base_url == "http://127.0.0.1:19080"
+
+
 def test_missing_config_file_is_not_an_error(tmp_path):
     with patch("os.getcwd", return_value=str(tmp_path)):
         assert _project_llm_config(repo_root=tmp_path) == {}
