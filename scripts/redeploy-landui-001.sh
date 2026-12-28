@@ -37,6 +37,9 @@ RUNTIME_PATHS=(
 
 EXCLUDES=(
   .git
+  # 服务器上的 vibe-anchor goal 状态是它自己的运行数据，内容与本地不同；
+  # 同步会把它覆盖成本地版本，--delete 会直接删掉。
+  .vibe-anchor
   venv311
   venv-prod
   node_modules
