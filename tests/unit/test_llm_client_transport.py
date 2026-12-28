@@ -160,3 +160,90 @@ def test_from_env_environment_still_wins_over_the_file(tmp_path, monkeypatch):
 def test_missing_config_file_is_not_an_error(tmp_path):
     with patch("os.getcwd", return_value=str(tmp_path)):
         assert _project_llm_config(repo_root=tmp_path) == {}
+
+
+def _isolate(monkeypatch):
+    """Detach ``from_env`` from anything configured on this host or checkout.
+
+    Two things reach it besides this test: the checkout's own ``config.yml``
+    (read through ``_project_llm_config``) and ``OPENAI_*`` in ``os.environ``
+    (something in the suite's import path puts them there). With those gone,
+    only what this test sets remains visible, so the assertion is about the
+    code under test rather than about the developer's machine.
+    """
+    import src.agent_framework.llm_client as m
+
+    monkeypatch.setattr(m, "_project_llm_config", lambda *a, **k: {})
+    # The class method may have been defined by another copy of this module
+    # (a test can load it twice under different names); silence the globals
+    # of the copy actually in use as well.
+    monkeypatch.setitem(
+        OpenAICompatibleResponsesClient.from_env.__func__.__globals__,
+        "_project_llm_config",
+        lambda *a, **k: {},
+    )
+    for key in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL"):
+        monkeypatch.delenv(key, raising=False)
+
+
+def _clear_llm_env(monkeypatch):
+    for name in (
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "OPENAI_MODEL",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_MODEL",
+        "TYPOMASTER_PLATFORM_LLM_API_KEY",
+        "TYPOMASTER_PLATFORM_LLM_BASE_URL",
+        "TYPOMASTER_PLATFORM_LLM_MODEL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_from_env_falls_back_to_the_platform_gateway(monkeypatch, tmp_path):
+    """A host configured only with TYPOMASTER_PLATFORM_LLM_* must not read as unconfigured.
+
+    Live on the production box (2026-12-29) ``from_env`` answered
+    ``https://api.openai.com / gpt-5.4 / enabled: False`` while the platform
+    gateway was serving chat on the same host: the CLI/tool layer never saw
+    the credential that actually exists.
+    """
+    _clear_llm_env(monkeypatch)
+    monkeypatch.setenv("TYPOMASTER_PLATFORM_LLM_BASE_URL", "https://claude-api.example.org/v1")
+    monkeypatch.setenv("TYPOMASTER_PLATFORM_LLM_API_KEY", "sk-platform-only")
+    monkeypatch.setenv("TYPOMASTER_PLATFORM_LLM_MODEL", "deepseek-v4.1-flash")
+    # No config.yml in reach: patch the file lookup, which otherwise reads
+    # the checkout's own config.yml and would hide the fallback under test.
+    _isolate(monkeypatch)
+    client = OpenAICompatibleResponsesClient.from_env()
+    assert client.is_enabled
+    assert client.config.base_url == "https://claude-api.example.org/v1"
+    assert client.config.model == "deepseek-v4.1-flash"
+    assert client.config.api_key == "sk-platform-only"
+
+
+def test_from_env_without_any_credential_stays_disabled(monkeypatch, tmp_path):
+    """No key anywhere → the honest "not configured", never a fake endpoint."""
+    _clear_llm_env(monkeypatch)
+    _isolate(monkeypatch)
+    client = OpenAICompatibleResponsesClient.from_env()
+    assert not client.is_enabled
+    assert client.config.api_key is None
+
+
+def test_an_explicit_openai_endpoint_still_beats_the_platform(monkeypatch, tmp_path):
+    _clear_llm_env(monkeypatch)
+    _isolate(monkeypatch)  # drops OPENAI_*, so it must run before the setenv calls
+    monkeypatch.setenv("TYPOMASTER_PLATFORM_LLM_BASE_URL", "https://claude-api.example.org/v1")
+    monkeypatch.setenv("TYPOMASTER_PLATFORM_LLM_API_KEY", "sk-platform-only")
+    monkeypatch.setenv("TYPOMASTER_PLATFORM_LLM_MODEL", "deepseek-v4.1-flash")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://my-own.example.net/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-operator-own")
+    monkeypatch.setenv("OPENAI_MODEL", "my-model")
+    client = OpenAICompatibleResponsesClient.from_env()
+    assert client.config.base_url == "https://my-own.example.net/v1"
+    assert client.config.model == "my-model"
+    assert client.config.api_key == "sk-operator-own"
+
+

@@ -48,6 +48,42 @@ def _project_llm_config(repo_root: Optional[Path] = None) -> Dict[str, Any]:
     return {}
 
 
+def _platform_llm_config_section() -> Dict[str, Any]:
+    """The built-in platform gateway, for callers with no endpoint of their own.
+
+    A deployment configures exactly one gateway: ``TYPOMASTER_PLATFORM_LLM_*``
+    drives the product chat, and it is the same credential the CLI/tool layer
+    should use. ``from_env`` used to read only ``OPENAI_*`` + ``config.yml``,
+    so on the production box (2026-12-29) it resolved to
+    ``https://api.openai.com`` with no key and reported "LLM is not configured"
+    while the platform gateway was serving chat on the very same host. Map the
+    platform variables onto the ``config.yml`` shape, in that shape's order of
+    precedence: ``TYPOMASTER_PLATFORM_LLM_*`` first, then the ``ANTHROPIC_*`` /
+    ``OPENAI_*`` fallbacks ``PlatformLLMConfig`` itself uses, then the shipped
+    defaults. Keyless (no platform key anywhere) yields ``{}`` — the client
+    then stays disabled, which is the honest answer.
+    """
+    api_key = (
+        os.getenv("TYPOMASTER_PLATFORM_LLM_API_KEY", "").strip()
+        or os.getenv("ANTHROPIC_AUTH_TOKEN", "").strip()
+        or os.getenv("OPENAI_API_KEY", "").strip()
+    )
+    if not api_key:
+        return {}
+    from .llm_credentials import PlatformLLMConfig
+
+    platform = PlatformLLMConfig.from_env()
+    return {
+        "llm": {
+            "enabled": True,
+            "base_url": platform.base_url,
+            "api_key": api_key,
+            "model": platform.model,
+            "max_output_tokens": 300,
+        }
+    }
+
+
 @dataclass
 class LLMClientConfig:
     """LLM client configuration"""
@@ -76,8 +112,16 @@ class OpenAICompatibleResponsesClient:
         as the place to put the endpoint/key, but CLI callers used to get
         ``from_config({})`` and reported "LLM is not configured" on a machine
         that was in fact configured (``llm-check``, 2026-12-28).
+
+        With neither ``OPENAI_*`` nor ``config.yml``, the shipped platform
+        gateway is the last resort (a production host configures only
+        ``TYPOMASTER_PLATFORM_LLM_*``; see
+        :func:`_platform_llm_config_section`). ``OPENAI_*`` variables would
+        still override the mapped values, so an operator's explicit choice
+        is never silently replaced.
         """
-        return cls.from_config(_project_llm_config())
+        return cls.from_config(_project_llm_config() or _platform_llm_config_section())
+
 
     @classmethod
     def from_request_config(cls, request_config: Dict[str, Any]) -> "OpenAICompatibleResponsesClient":
