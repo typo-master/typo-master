@@ -1,6 +1,6 @@
 # 白话版：我们连的是哪个大模型地址？额度怎么算？（2026-12-29）
 
-这篇不带术语，回答两个问题：**我们的大模型到底连的是哪个地址、真的能通吗**；**新用户进来有多少免费额度、怎么扣、扣完会怎样**。
+这篇不带术语，回答三个问题：**我们的大模型到底连的是哪个地址、真的能通吗**；**新用户进来有多少免费额度、怎么扣、扣完会怎样**；**额度用完了怎么继续用（自己带 Key，三步）**。
 每条结论都跟着一条能自己敲的命令或一个真实数字，想核对直接照着跑。
 
 ## 一、连的是哪个地址？——是，就是 `https://claude-api.myaigchub.cn/v1`
@@ -100,9 +100,62 @@ DecisionAgent 样例决策: {..."decision_source": "llm", "model": "deepseek-v4.
 
 ### 用完会怎样
 
-- 请求开始前就拒绝，不会"先扣一半再报错"。
-- 提示语是给人看的：告诉用户本月免费额度已用完，可以去"设置"里填自己的 API Key 继续用。
-- 用量页面上就能看到 `used / granted / remaining` 和百分比。
+- 请求开始前就拒绝，不会"先扣一半再报错"；模型一次都没被调用（实测 `model_calls=0`）。
+- 聊天框里直接弹出一条黄色提示，旁边就是按钮：**「去设置页填自己的 Key」**，点一下跳到设置页的"模型"标签、光标落在 Key 输入框。
+- 拒绝的原文（界面里看到的就是这段）：
+
+  > 本月的免费平台额度已用完（本月赠送 10,000,000 tokens，已用 10,000,000）。有两个办法继续用：
+  > ① 现在就能用：打开「设置 → 模型」，把「API 地址」「模型名称」「API Key」换成你自己的 OpenAI 兼容服务（例如 https://api.openai.com/v1 + 你的 Key），保存后对话请求直连你的服务商，本平台不扣额度、不计费；
+  > ② 等下个月 1 号：免费额度自动恢复，无需任何操作。
+
+- 用量页面上能看到 `used / granted / remaining`、百分比，以及 `quota_state`（`available` 或 `exhausted`）和 `next_step`（去哪个页面、填哪三个字段）。
+
+## 三、1000 万用完了，怎么继续用？（自己带 Key，三步）
+
+平台额度只是"试用装"。用完之后**不用充值**——把模型换成你自己的，从此本平台不再计你的费。
+
+### 第 1 步：准备三样东西
+
+任何 **OpenAI 兼容**的服务都行（OpenAI 官方、DeepSeek、通义、硅基流动、自建网关……），你只需要手里有三样：
+
+| 字段 | 长什么样 | 举例 |
+|---|---|---|
+| API 地址 | 以 `/v1` 结尾的地址 | `https://api.openai.com/v1`、`https://api.deepseek.com/v1` |
+| 模型名称 | 服务商文档里的模型 id | `gpt-4o-mini`、`deepseek-chat` |
+| API Key | 服务商给你的 `sk-...` | `sk-xxxx...`（只填进这个输入框，本平台不落库明文） |
+
+### 第 2 步：填进去并保存
+
+1. 登录后点右上角头像 → **「设置（含每月额度 / 自己的 API Key）」**（或直接打开 `/settings`）；
+2. 停在"模型"标签页（页面顶部就是「平台额度用量（本月）」卡片）；
+3. 把上面三样分别填进 **API 地址 / 模型名称 / API Key**，点 **「保存 LLM 配置」**；
+4. 保存后浏览器本地会记住这份配置，**下一次发消息就生效**（不用重启、不用刷新登录）。
+
+> 想换回平台额度：把 **API Key 清空、点保存**即可——留空就是"用平台"，此时才按本月额度计量。
+
+### 第 3 步：怎么确认真的换成功了
+
+发一句话，然后看两处：
+
+- **设置页的「平台额度用量（本月）」**：`本月已用` 数字**不再增长**（自带 Key 的请求根本不进平台账本）；
+- **聊天回复里**：正常拿到回答；如果因 Key/地址写错而失败，报错来自你自己的服务商（例如 401），而不是"本月免费额度已用完"。
+
+命令行复核（不用登录网页，直接问接口，Key 只在服务端使用、不打印）：
+
+```bash
+# 换成你自己的 JWT 与三个字段；这里只看结果状态与账本数字
+curl -s -H "Authorization: Bearer <你的登录 JWT>" \
+     https://typomaster.myaigchub.cn/api/v1/llm/usage | head -c 400
+# → "quota_state":"exhausted"（用完时）/ "available"；"next_step":{"path":"/settings",...}
+```
+
+### 三种来源对照
+
+| 你的操作 | 谁出钱 | 扣不扣平台额度 | 月底恢复吗 |
+|---|---|---|---|
+| 什么都不填（平台钥匙在服务器上） | 平台 | **扣**（每月 1000 万，按自然月） | 每月 1 号自动恢复 |
+| 填了自己的 API Key | **你自己**（付给你的服务商） | 不扣、不记账 | 与你无关 |
+| 不登录、又没填 Key | —— | 直接拒绝（要先登录才能领额度） | —— |
 
 ## 遗留风险（说清楚，不藏着）
 
@@ -117,3 +170,5 @@ DecisionAgent 样例决策: {..."decision_source": "llm", "model": "deepseek-v4.
 - 额度与计量代码：`app/backend/llm_quota.py`、`app/backend/storage.py`（`get_llm_quota` / `add_llm_quota_usage`）、`app/agent/runtime.py`（`_meter_usage` / `_settle_quota`）。
 - 账号计量解析：`src/agent_framework/claude_sdk_runtime.py` 的 `_usage_event` 与 `_usage_from_model_usage`，单测 `tests/unit/test_usage_event_billing.py`。
 - 额度单测：`tests/unit/test_llm_quota.py`、`tests/unit/test_tool_llm_allowance.py`。
+- "用完怎么办"的接口字段：`GET /api/v1/llm/usage` 返回 `quota_state` 与 `next_step`；SSE 拒绝事件带 `code=llm_quota`、`quota`、`next_step`（`app/agent/runtime.py` 的 `chat_stream` 拒绝块）；页面入口在 `app/frontend/src/components/AIChat/index.tsx`（黄色提示 + 按钮）与 `app/frontend/src/pages/Settings.tsx`（额度卡片 + 「填入自己的 API Key」按钮）。
+- 全链路实测脚本：`scripts/llm_allowance_e2e.py`（8 步，含 BYOK 零记账），单测 `tests/unit/test_llm_quota_gate.py`（BYOK 不碰账本）、`tests/unit/test_main_api.py::TestLlmQuotaEndpoint`。
