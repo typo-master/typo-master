@@ -45,16 +45,28 @@ class ColoredFormatter(logging.Formatter):
     }
     
     def format(self, record: logging.LogRecord) -> str:
-        """Format log record with colors"""
+        """Format log record with colors.
+
+        `logger.exception(...)` attaches `exc_info` to the record; the line must
+        carry the traceback or the only trace of a production failure is a bare
+        "could not ..." with no stack (seen in /var/log/typomaster.out on
+        2026-12-29: `workspace reconciliation could not read rows`, repeated, no
+        exception text anywhere).
+        """
         color = self.COLORS.get(record.levelname, self.COLORS['RESET'])
         reset = self.COLORS['RESET']
-        
+
         timestamp = datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')
         level = record.levelname
         name = record.name
         message = record.getMessage()
-        
-        return f"{color}[{timestamp}] [{level:8}] {name}: {message}{reset}"
+
+        line = f"{color}[{timestamp}] [{level:8}] {name}: {message}"
+        if record.exc_info:
+            line += "\n" + self.formatException(record.exc_info)
+        if record.stack_info:
+            line += "\n" + record.stack_info
+        return line + reset
 
 
 def get_logger(name: str, level: str = "INFO") -> logging.Logger:
