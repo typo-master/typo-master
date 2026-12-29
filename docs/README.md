@@ -4,7 +4,9 @@
 
 ## design
 
-（暂无；设计相关文档暂时留在根目录，如 `SANDBOX_RUNTIME_DESIGN.md`、`PRD.md`）
+- [核心指标：有价值的 PR 2026-12-30](design/2026-12-30-pr-quality-metric.md) — 产品唯一核心指标：定义、当前基线（60 PR 合并 14、46/46 too_small、扩词后过闸仓 2→26）、度量口径、提升路线图与后续需求约定
+
+（其余设计类文档仍留在根目录，如 `SANDBOX_RUNTIME_DESIGN.md`、`PRD.md`）
 
 ## ops
 
