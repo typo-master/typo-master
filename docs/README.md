@@ -12,7 +12,9 @@
 
 ## audits
 
-（暂无；审计类文档暂时在根目录，如 `SANDBOX_PROTOCOL_AUDIT_2026-12.md`、`SANDBOX_PENTEST_2026-12.md`）
+- [PR 产出价值审计 2026-12-30](audits/2026-12-30-pr-output-value.md) — 60 个产品 PR 合并率 23.3%、46/46 过不了质量闸门、Blenvy 聚合候选今天可提；含被拒原话、根因与改进项
+
+（早期审计类文档仍在根目录，如 `SANDBOX_PROTOCOL_AUDIT_2026-12.md`、`SANDBOX_PENTEST_2026-12.md`）
 
 ## guides
 
