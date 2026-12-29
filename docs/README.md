@@ -1,0 +1,34 @@
+# 文档索引
+
+按类别归档，长期文档只放分类目录，不放 `docs/` 根。旧文档仍平铺在根目录、尚未迁移，链接保原路径。
+
+## design
+
+（暂无；设计相关文档暂时留在根目录，如 `SANDBOX_RUNTIME_DESIGN.md`、`PRD.md`）
+
+## ops
+
+- [沙箱工作区端到端实测 2026-12-30](ops/e2e-sandbox-workspace-2026-12-30.md) — 生产账号真实跑通上传→运行→产出→删除；含 worker transport 读超时、生产日志丢堆栈两个缺陷的修复与复现步骤
+
+## audits
+
+（暂无；审计类文档暂时在根目录，如 `SANDBOX_PROTOCOL_AUDIT_2026-12.md`、`SANDBOX_PENTEST_2026-12.md`）
+
+## guides
+
+（暂无；使用/部署指南暂时在根目录，如 `DEPLOY_LANDUI_001.md`、`AGENT_USAGE_GUIDE.md`）
+
+## notes
+
+（暂无）
+
+## archive
+
+（暂无）
+
+## 根目录（待迁移）
+
+`AGENT_ARCHITECTURE.md`、`AGENT_WORKFLOW.md`、`API_REFERENCE.md`、`BWRAP_UPGRADE_2026-12.md`、
+`CHANGELOG.md`、`FEATURES.md`、`LLM_*.md`、`MEMORY_*.md`、`PROJECT_STATUS.md`、`REFACTORING_SUMMARY.md`、
+`SANDBOX_*.md`、`SKILLS.md`、`TODO.md`、`TOOL_API.md`、`USER_GUIDE.md`、`fork-cleanup/`、`phase1-flow-picture.md`、
+`saved-pr-history.md`、`superpowers/`
