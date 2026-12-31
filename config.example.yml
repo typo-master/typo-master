@@ -33,8 +33,10 @@ spell:
 # Pull Request Configuration
 pr:
   auto_create: false
-  min_typos_for_pr: 1
-  min_stars_for_pr: 50
+  # 与 pr_quality.py 的 DEFAULT_* 保持一致：低于 3 处改动、低于 100 星的仓库不提。
+  # 调低这两个值等于放开低价值 PR，必须同时给出合并不下降的证据（CLAUDE.md 第 2 条）。
+  min_typos_for_pr: 3
+  min_stars_for_pr: 100
   min_activity_score: 30
   validate_before_create: true
   include_detailed_description: true

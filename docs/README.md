@@ -37,7 +37,10 @@
 
 ## 根目录（待迁移）
 
-`AGENT_ARCHITECTURE.md`、`AGENT_WORKFLOW.md`、`API_REFERENCE.md`、`BWRAP_UPGRADE_2026-12.md`、
-`CHANGELOG.md`、`FEATURES.md`、`LLM_*.md`、`MEMORY_*.md`、`PROJECT_STATUS.md`、`REFACTORING_SUMMARY.md`、
-`SANDBOX_*.md`、`SKILLS.md`、`TODO.md`、`TOOL_API.md`、`USER_GUIDE.md`、`fork-cleanup/`、`phase1-flow-picture.md`、
-`saved-pr-history.md`、`superpowers/`
+这批是早期的平铺文档，链接仍按原路径。**先读这两份，它们已经是现状**：
+[PROJECT_STATUS.md](PROJECT_STATUS.md)（项目现状）、[FEATURES.md](FEATURES.md)（功能清单与闸门边界）。
+
+其余：`AGENT_ARCHITECTURE.md`、`AGENT_WORKFLOW.md`、`AGENT_USAGE_GUIDE.md`、`API_REFERENCE.md`、
+`BWRAP_UPGRADE_2026-12.md`、`CHANGELOG.md`、`LLM_*.md`、`MEMORY_*.md`、`REFACTORING_SUMMARY.md`、
+`SANDBOX_*.md`、`SKILLS.md`、`TODO.md`、`TOOL_API.md`、`USER_GUIDE.md`、`fork-cleanup/`、
+`phase1-flow-picture.md`、`saved-pr-history.md`、`superpowers/`

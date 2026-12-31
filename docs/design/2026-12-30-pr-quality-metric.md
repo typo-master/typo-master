@@ -9,7 +9,7 @@
 产品历史上的 PR **有产出，但价值密度极低**：60 个模板化 PR 合并 14 个（23.3%），2026-10 之后的 46 个只合并 5 个（10.9%），每个 PR 都是 1 文件 1~2 行；41 个被关的 PR 里 37 个无评论直接关闭，其中一次被维护者原话 `Closed yet again and blocked user for a period` 拉黑。
 同一套闸门今天复判这 46 个 PR，**46/46 判 `too_small`**——历史合并率是"无闸门 + 每 PR 一行"下的数字，继续沿用只会重复 2026-10 的骚扰。
 
-根因不是「写得不够多」，而是三个结构性缺陷（详见 [审计：PR 产出价值](audits/2026-12-30-pr-output-value.md)）：
+根因不是「写得不够多」，而是三个结构性缺陷（详见 [审计：PR 产出价值](../audits/2026-12-30-pr-output-value.md)）：
 
 | 根因 | 表现 | 本轮修复 |
 |---|---|---|
@@ -109,7 +109,7 @@
 
 ## 7. 相关文档
 
-- [审计：PR 产出价值 2026-12-30](audits/2026-12-30-pr-output-value.md) — 历史 60 个 PR 的合并率、维护者原话、46/46 复判
+- [审计：PR 产出价值 2026-12-30](../audits/2026-12-30-pr-output-value.md) — 历史 60 个 PR 的合并率、维护者原话、46/46 复判
 - 过程产物：`.vibe-anchor/goal/sessions/c49bf7c3-70b3-42ab-bec5-05528b1cd517/`
   - `t3-plan.md` / `t3-implement.md` / `t3_dryrun.py` / `t3_dryrun.json`
   - `t4_dryrun.py` / `t4_candidates.md` / `t4_dryrun.json`

@@ -496,5 +496,5 @@ await coordinator.task_queue.join()  # Wait for all tasks
 
 - Read the [Architecture Documentation](AGENT_ARCHITECTURE.md)
 - Explore the [Tool API Documentation](TOOL_API.md)
-- Check out the [Examples](examples/)
-- Review the [Test Cases](tests/)
+- Check out the [Examples](../src/scripts/)（没有单独的 examples 目录，示例都在 CLI 脚本里）
+- Review the [Test Cases](../tests/)

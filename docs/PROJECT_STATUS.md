@@ -1,287 +1,96 @@
-# TypoAgent Project Status
+# 项目现状（PROJECT_STATUS）
 
-## Overview
+> 最后按实际代码核对：2027-01-01。本文件只描述**现在真实有的东西**。
+> 历史叙事（"Web3 多智能体框架、120 项任务完成度 47%"）是 2025 年的规划稿，
+> 已经不再对应任何真实功能，别拿它当现状看。
 
-The Web3 Typo Hunter Agent System is a state-of-the-art multi-agent framework designed for intelligent typo hunting in Web3 projects. This document provides the current status of the project.
+## 一句话
 
-## Completion Status
+一个「GitHub 贡献助手」：用户在网页里用中文/英文描述目标，智能体用 GitHub 工具与沙箱
+替他在仓库里找问题、改代码、提 PR，并自己记住哪些仓库能碰、哪些被拒过。
 
-### Overall Progress: 56/120 tasks (47%)
+**唯一核心指标：合并且被维护者认为有价值的 PR**（不是提了多少 PR）。定义、基线、
+度量口径与后续所有需求的约定见
+[design/2026-12-30-pr-quality-metric.md](design/2026-12-30-pr-quality-metric.md)，
+当前真实数字（`metrics` CLI）见
+[design/2027-01-01-value-metrics.md](design/2027-01-01-value-metrics.md)。
 
-**High Priority Tasks: 27/27 completed (100%)**
-**Medium Priority Tasks: 29/93 completed (31%)**
-**Low Priority Tasks: 0/0 completed (0%)**
+## 三层结构
 
-## Completed Components
+| 层 | 位置 | 现在的真实职责 |
+|---|---|---|
+| 产品界面 | `app/frontend/`（React 18 + TS + Ant Design + Vite） | 首页、AI 对话、Skills / MCP / 触发器 / 任务四个工作区标签页、沙箱工作区、设置、集成文档、合规页 |
+| 产品后端 | `app/backend/`（FastAPI） | 登录与多 GitHub 账号、会话与流式对话、异步工作流、沙箱作业队列与 worker 注册、工作区上传/运行/产物、平台 LLM 免费额度账本 |
+| 智能体 | `src/agents/` + `src/agent_framework/` | `TypoMasterAgent` 是**唯一**产品智能体：Claude Agent SDK 驱动的对话循环 + LangGraph 确定性流程（克隆→扫描→质量→修复→判定→PR→报告） |
+| 自动化与记忆 | `src/web3_typo_hunter/core/` | autopilot 循环、PR 质量闸门、PR 记忆、仓库进度、提交范围、价值指标 |
 
-### Core Framework (19 modules)
+## 现在真实可用的能力
 
-#### Agent Foundation
-- ✅ BaseAgent with lifecycle management
-- ✅ AgentConfig and AgentState
-- ✅ Message passing system
-- ✅ Tool system with decorator registration
-- ✅ Context and State management
-- ✅ Logger with structured output
+### 1. 对话 + 工具（主路径）
 
-#### Advanced Features
-- ✅ State Machine for behavior orchestration
-- ✅ Error Handler with retry logic
-- ✅ Config Manager with environment support
-- ✅ Metrics Collector and Performance Monitor
-- ✅ Health Monitor and Heartbeat
-- ✅ Resource Manager and Rate Limiter
-- ✅ Security and Authentication
-- ✅ Vector DB for agent memory
-- ✅ Collaboration Manager and Consensus
-- ✅ Knowledge Base management
-- ✅ Audit Logger and Tracer
-- ✅ Plugin System
-- ✅ Workflow Engine and Task Scheduler
-- ✅ Distributed deployment support
-- ✅ Fault Tolerance Manager
-- ✅ Analytics Engine
-- ✅ Deployment Manager
-- ✅ Async Utils
-- ✅ Testing Framework
-- ✅ Learning Mechanisms
+`TypoMasterAgent` 的工具集（`src/agent_framework/agent_tools.py`）：
+`run_typo_workflow`、`run_bug_review`、`discover_repositories`、`plan_github_goal`、
+`scan_repository`、`fix_typos`、`create_pull_request`、`execute_skill`、
+`list_capabilities`、`call_mcp_tool`、`check_pr_quality`、`check_repo_progress`、
+`block_repository`、`unblock_repository`、`list_blocked_repositories`。
 
-### Tool System (6 categories, 30+ tools)
+模型自己决定调哪个、读结构化结果、决定下一步；工具调用被 `tools=[]` /
+`setting_sources=[]` / `strict_mcp_config` 隔离（见 memory `typo-master-sdk-tool-isolation`）。
 
-- ✅ GitHub API Tools (search, repo info, PRs, files, branches)
-- ✅ Git Operation Tools (clone, checkout, commit, push)
-- ✅ Spell Checking Tools (check, correct, suggestions, Web3 filtering)
-- ✅ File Operation Tools (read, write, search, replace)
-- ✅ PR Creation Tools (create, validate, format)
-- ✅ Report Generation Tools (CSV, JSON, Markdown, HTML)
+### 2. PR 自动化，但带闸门
 
-### Specialized Agents (8 agents)
+- **质量闸门** `check_candidate(...)`（`core/pr_quality.py`）：typo 数量下限、仓库星标下限、
+  可疑目标（锁文件/版本文件/dotfile/URL）、diff 体量、模板/AI 文案标记 → 判定码
+  `too_small` / `suspicious_target` / `low_value_repo` / `templated_copy` / `duplicate` 等。
+- **提交范围** `contribution_scope`（`core/contribution_scope.py`）：**默认只碰自己的仓库**，
+  别人的仓必须 opt-in（`TYPOMASTER_CONTRIBUTION_OPTIN` 或 `pr.allowed_external_repos`），
+  被拉黑先于一切。见 [guides/2027-01-01-contribution-scope.md](guides/2027-01-01-contribution-scope.md)。
+- **反骚扰** `pr_memory`（`core/pr_memory.py`）：拉黑、被拒后 30 天静默、同仓待评审上限、
+  每日预算；`refresh_pr_states()` 回查自己提过的 PR 并写回终态；
+  `backfill_from_history()` 把旧账本/日志里的历史 PR 补进记忆
+  （见 [design/2027-01-01-pr-memory-backfill.md](design/2027-01-01-pr-memory-backfill.md)）。
+- **价值指标** `value_metrics`（`core/value_metrics.py`）：合并率（分母只算已终结）、
+  维护者负反馈率、静默关闭率、平均改动文件数、重复提交组数、按类型/按月分组。
+  CLI：`metrics [--days N] [--json]`。
 
-- ✅ ProjectDiscoveryAgent - Search and analyze Web3 projects
-- ✅ TypoScannerAgent - Scan repositories for typos
-- ✅ TypoFixerAgent - Fix spelling errors
-- ✅ PRCreatorAgent - Create pull requests
-- ✅ ReportGeneratorAgent - Generate reports
-- ✅ CoordinatorAgent - Orchestrate workflows
-- ✅ QualityEvaluatorAgent - Evaluate fix quality
-- ✅ DecisionAgent - Make strategic decisions
+### 3. 沙箱工作区（已端到端跑通）
 
-### CLI Integration
+上传项目 → 在隔离环境执行命令 → 页面看 stdout 与产物 → 删除。后端 `workspace_routes.py`
+（`/api/v1/workspaces` 增删查、`/{id}/run`、`/{id}/cancel`）通过 `/api/v1/sandbox` 的
+作业队列派发给 worker；隔离能力（bubblewrap / slirp4netns / systemd 加固）在独立仓库
+`agent-sandbox`。实测记录见 [ops/e2e-sandbox-workspace-2026-12-30.md](ops/e2e-sandbox-workspace-2026-12-30.md)。
 
-- ✅ Refactored CLI to use CoordinatorAgent
-- ✅ Async command execution
-- ✅ GitHub token authentication
-- ✅ Multiple workflow support
+### 4. 登录与多账号
 
-### Documentation
+GitHub OAuth 登录（身份）+ **独立的**写授权（OAuth App / GitHub App / classic PAT /
+fine-grained PAT 四选一，`credential_type` 落库）。PR 一律以**用户自己的账号**创建；
+没有可写令牌时 `/agent/workflows` 直接 403，不借用服务器令牌。令牌 Fernet 加密落库，
+无密钥则一律不存（fail closed）。
 
-- ✅ Agent Architecture Documentation
-- ✅ Agent Usage Guide
-- ✅ Tool API Documentation
-- ✅ Changelog
-- ✅ Features Documentation
+### 5. 平台 LLM 额度
 
-### Test Suite
+`/api/v1/llm/usage` 返回当前额度；`llm_quota` 只对**平台 Key** 记账（BYOK 不进账本），
+月度账本用条件 UPDATE 防并发超发。`/capabilities` 在缺 `JWT_SECRET` 或加密密钥时返回
+`environment_warnings()`。
 
-- ✅ BaseAgent tests
-- ✅ Tool system tests
-- ✅ GitHub tools tests
-- ✅ Spell tools tests
-- ✅ Agent communication tests
-- ✅ End-to-end workflow tests
-- ✅ Integration tests
+## 明确没有的东西
 
-## Remaining Work
+- **没有多智能体协作**：`CoordinatorAgent` / `SkillCoordinatorAgent` / `SkillAgent` 已删除
+  或只剩兼容别名，不要按"多 agent 讨论/投票"去理解代码。
+- **没有自动定时提 PR**：`ecosystem.config.js` 里 autopilot 是 `autostart: false`，
+  本机 `pm2 list` 为 stopped，无 crontab，无 systemd timer。要开必须显式 `pm2 start`。
+- **没有真实的用户数据**：本地 + 生产库 19 个账号全部是 e2e/probe/stress 测试账号。
+  详见 [audits/2027-01-01-product-value.md](audits/2027-01-01-product-value.md)。
+- **没有观测**：生产 vhost 的 `access_log` 是关的，`workflow_tasks` 没有 `user_id`/`kind` 列
+  ——"有没有人用、谁在用"目前无法从系统里答出来（审计 §6，需动生产，待授权）。
 
-### Medium Priority Tasks (64 pending)
+## 模块与文档对应
 
-- Additional test coverage
-- Performance optimization
-- Advanced security features
-- Web-based management interface
-- Multi-tenant support
-- Advanced analytics dashboard
-- More specialized agents
-- Enhanced error handling
-- Plugin marketplace
-- Internationalization support
-
-### Future Enhancements
-
-- Vector database production integration
-- Agent learning mechanisms
-- Predictive maintenance
-- Cost optimization
-- Mobile support
-- Advanced collaboration patterns
-- Scalability improvements
-- Enhanced testing coverage
-
-## Architecture Highlights
-
-### Multi-Agent System
-- 8 specialized agents working together
-- Coordinator for orchestration
-- Message-based communication
-- Shared knowledge base
-
-### Scalability
-- Distributed deployment support
-- Load balancing
-- Service discovery
-- Fault tolerance
-
-### Observability
-- Comprehensive metrics collection
-- Performance monitoring
-- Health checks
-- Audit logging
-- Distributed tracing
-
-### Extensibility
-- Plugin system
-- Custom tool registration
-- Workflow engine
-- Configurable policies
-
-## Deployment Options
-
-### Single Machine
-- All agents on one machine
-- Simple setup
-- Easy debugging
-
-### Distributed
-- Cluster management
-- Load balancing
-- Service discovery
-- Failover support
-
-### Cloud Ready
-- Docker support
-- Kubernetes manifests
-- Environment configs
-- Health monitoring
-
-## Current Capabilities
-
-### Core Functionality
-- ✅ Find Web3 projects on GitHub
-- ✅ Scan repositories for typos
-- ✅ Fix spelling errors
-- ✅ Create pull requests
-- ✅ Generate reports
-- ✅ Batch processing
-
-### Advanced Features
-- ✅ Agent collaboration
-- ✅ Conflict resolution
-- ✅ State persistence
-- ✅ Performance tracking
-- ✅ Error recovery
-- ✅ Resource management
-- ✅ Security controls
-
-## Next Steps
-
-### Immediate Priorities
-1. Complete remaining test coverage
-2. Performance optimization
-3. Enhanced documentation
-4. Bug fixes and stability improvements
-
-### Short-term Goals
-1. Web-based management interface
-2. Advanced analytics dashboard
-3. More specialized agents
-4. Enhanced plugin system
-
-### Long-term Vision
-1. Production-ready vector database
-2. Agent learning capabilities
-3. Multi-tenant support
-4. Mobile application
-
-## System Requirements
-
-### Minimum Requirements
-- Python 3.8+
-- 4GB RAM
-- 2 CPU cores
-- 10GB disk space
-
-### Recommended Requirements
-- Python 3.10+
-- 8GB RAM
-- 4 CPU cores
-- 20GB disk space
-- SSD storage
-
-## Known Limitations
-
-### Current Limitations
-- In-memory vector storage (demo only)
-- Basic embedding model (hash-based)
-- Limited plugin ecosystem
-- No web interface yet
-
-### Planned Improvements
-- Production vector database (Chroma, Pinecone, etc.)
-- Real embedding models (OpenAI, HuggingFace)
-- Plugin marketplace
-- Web-based dashboard
-
-## Performance Metrics
-
-### Benchmarks
-- Project discovery: ~100 repos/minute
-- Typo scanning: ~1000 files/minute
-- PR creation: ~10 PRs/minute
-- Report generation: ~100 reports/minute
-
-### Scalability
-- Supports 1000+ concurrent tasks
-- Handles 10,000+ agents
-- Processes 100,000+ files per batch
-
-## Security Features
-
-### Implemented
-- Role-based access control
-- API key authentication
-- Audit logging
-- Permission checking
-
-### Planned
-- OAuth support
-- 2FA integration
-- Encryption at rest
-- Secure communication
-
-## Support and Maintenance
-
-### Documentation
-- Comprehensive guides
-- API reference
-- Architecture docs
-- Usage examples
-
-### Testing
-- Unit tests
-- Integration tests
-- End-to-end tests
-- Performance tests
-
-### Monitoring
-- Health checks
-- Metrics collection
-- Performance tracking
-- Error logging
-
-## Conclusion
-
-The TypoAgent project has achieved significant progress with all high-priority tasks completed. The system provides a robust, scalable, and extensible framework for intelligent typo hunting in Web3 projects. Continued development will focus on advanced features, performance optimization, and production readiness.
-
-**Status: Production Ready for Core Features**
-**Version: 0.1.0**
-**Last Updated: 2026-02-05**
+| 你想改的东西 | 先读 |
+|---|---|
+| 对话循环 / 工具 | [`AGENT_ARCHITECTURE.md`](AGENT_ARCHITECTURE.md)、`src/agent_framework/agent_tools.py` |
+| 提 PR 的判定 | [`design/2026-12-30-pr-quality-metric.md`](design/2026-12-30-pr-quality-metric.md)、`core/pr_quality.py` |
+| 反骚扰与记忆 | [`MEMORY_SYSTEM.md`](MEMORY_SYSTEM.md)、`core/pr_memory.py` |
+| 沙箱与工作区 | [`SANDBOX_RUNTIME_DESIGN.md`](SANDBOX_RUNTIME_DESIGN.md)、`app/backend/workspace_routes.py` |
+| 登录 / 授权 | [`API_REFERENCE.md`](API_REFERENCE.md)、`app/backend/auth.py`、`credentials.py` |
+| 生产部署 | [`DEPLOY_LANDUI_001.md`](DEPLOY_LANDUI_001.md) |
