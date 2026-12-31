@@ -126,11 +126,14 @@ agent_memory/
 
 ## API配置
 
-使用阿里云百炼API（已配置）：
+使用任何 OpenAI 兼容端点（下例为阿里云百炼）：
+
 ```bash
-export OPENAI_API_KEY="sk-sp-6ae28092e0874696a091f765c7e0118b"
+export OPENAI_API_KEY="<你的 key>"   # 不要提交到仓库
 export OPENAI_BASE_URL="https://coding.dashscope.aliyuncs.com/apps/anthropic"
 export OPENAI_MODEL="kimi-k2.5"
 ```
+
+> 本文件曾内联一个真实 API Key（2027-01-01 已移除）。仓库是公开的，历史上任何出现在这里的 key 都必须视为已泄露并作废。
 
 记忆系统已就绪！

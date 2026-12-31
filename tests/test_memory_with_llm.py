@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
 """
-Test memory system with real LLM API
+Manual smoke script: the memory system against a real LLM API.
+
+Not a pytest suite — it talks to a live endpoint, so pytest never collects
+it (``test_*`` functions here would otherwise be imported during collection
+and, worse, mutate ``os.environ`` for every later test in the session; that
+is exactly how a stale ``OPENAI_MODEL`` leaked into
+``test_llm_client_transport``). Run it directly if you need it:
+
+    OPENAI_API_KEY=<your key> python tests/test_memory_with_llm.py
 """
 
 import asyncio
@@ -8,19 +16,15 @@ import os
 import sys
 from pathlib import Path
 
-# Set API configuration
-os.environ["OPENAI_API_KEY"] = "sk-sp-6ae28092e0874696a091f765c7e0118b"
-os.environ["OPENAI_BASE_URL"] = "https://coding.dashscope.aliyuncs.com/apps/anthropic"
-os.environ["OPENAI_MODEL"] = "kimi-k2.5"
-os.environ["LLM_ENABLED"] = "true"
-
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+# Deliberately no module-level os.environ mutation: a pytest collection of
+# this file must not change the environment of every later test.
 from src.agent_framework.llm_client import OpenAICompatibleResponsesClient
 from src.agent_framework.unified_memory import UnifiedMemoryManager, get_memory_manager
 
 
-async def test_llm_connection():
+async def check_llm_connection():
     """Test LLM API connection"""
     print("=" * 50)
     print("Testing LLM API Connection")
@@ -51,7 +55,7 @@ async def test_llm_connection():
         return False
 
 
-async def test_memory_with_llm():
+async def check_memory_with_llm():
     """Test memory system with LLM integration"""
     print("\n" + "=" * 50)
     print("Testing Memory System with LLM")
@@ -145,7 +149,7 @@ async def test_memory_with_llm():
             shutil.rmtree(temp_dir)
 
 
-async def test_with_coordinator():
+async def check_with_coordinator():
     """Test with CoordinatorAgent"""
     print("\n" + "=" * 50)
     print("Testing CoordinatorAgent Memory")
@@ -200,13 +204,13 @@ async def main():
     results = []
 
     # Test 1: LLM Connection
-    results.append(("LLM Connection", await test_llm_connection()))
+    results.append(("LLM Connection", await check_llm_connection()))
 
     # Test 2: Memory System
-    results.append(("Memory System", await test_memory_with_llm()))
+    results.append(("Memory System", await check_memory_with_llm()))
 
     # Test 3: Coordinator Integration
-    results.append(("Coordinator Agent", await test_with_coordinator()))
+    results.append(("Coordinator Agent", await check_with_coordinator()))
 
     # Summary
     print("\n" + "=" * 60)
