@@ -176,7 +176,7 @@ def collect_saved_pull_requests(root: Optional[Path] = None) -> List[Dict[str, A
     if _path_key(root_ledger) != _path_key(Path(LEDGER_PATH)):
         ledger_paths.append(root_ledger)
     for ledger in ledger_paths:
-        source = "data/autopilot_pr_history.jsonl"
+        source = _relative(ledger, root) or "data/autopilot_pr_history.jsonl"
         for row in _read_jsonl(ledger):
             add(row.get("repo"), row.get("path"), row.get("typo"), row.get("pr_url"), source)
     for summary in collect_state_summaries(root):

@@ -30,6 +30,7 @@ from .pr_quality import (
 )
 from .repo_progress import record_progress
 from .pr_memory import (
+    backfill_from_history,
     daily_budget_exhausted,
     refresh_pr_states,
     refresh_rejection_reasons,
@@ -492,6 +493,17 @@ class ContributionOrchestrator:
         # 每轮开始前回查本账号过去 PR 的状态：merged/closed 写回记忆，
         # 被关闭的仓库自动进入冷却，下一轮选仓时跳过。
         if create_pr:
+            # 先把旧账本/日志里出现过、但没进记忆的 PR 补成 created 行：
+            # 否则 refresh_pr_states 永远查不到它们的合并结果，价值指标也缺分母。
+            try:
+                backfilled = backfill_from_history()
+                if backfilled.get("backfilled"):
+                    logger.info(
+                        "PR 记忆回填：新增 %s 条 created 记录（跳过 %s 条）",
+                        backfilled.get("backfilled"), backfilled.get("skipped"),
+                    )
+            except Exception as exc:  # noqa: BLE001 - 回填失败不阻断本轮
+                logger.warning(f"PR 记忆回填失败: {exc}")
             try:
                 refresh = refresh_pr_states(self.github)
                 if refresh.get("updated"):

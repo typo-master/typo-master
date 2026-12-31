@@ -169,6 +169,12 @@ def parse_args():
     )
     metrics_parser.add_argument("--json", action="store_true", help="输出原始 JSON")
 
+    backfill_parser = subparsers.add_parser(
+        "backfill-prs",
+        help="把旧账本/日志里的 PR 补进记忆库，使合并结果与价值指标能覆盖历史提交",
+    )
+    backfill_parser.add_argument("--limit", type=int, default=50, help="本次最多补多少条")
+
     quality_parser = subparsers.add_parser("check-pr", help="干跑 PR 质量闸门，判断这次改动会不会被拒")
     quality_parser.add_argument("--kind", default="typo", help="typo/bug/security/issue/translation")
     quality_parser.add_argument("--repo", required=False, default="", help="owner/repo")
@@ -339,6 +345,15 @@ async def run_metrics_command(args):
     return summary
 
 
+async def run_backfill_prs_command(args):
+    """把旧账本/日志里的 PR 补进记忆库（幂等，可反复运行）。"""
+    from src.web3_typo_hunter.core.pr_memory import backfill_from_history
+
+    result = backfill_from_history(limit=args.limit)
+    logger.info("PR 记忆回填: %s", json.dumps(result, ensure_ascii=False))
+    return result
+
+
 async def run_block_repo_command(args):
     """屏蔽一个仓库/组织：之后分析阶段即跳过。"""
     from src.web3_typo_hunter.core.repo_blocklist import block
@@ -465,6 +480,8 @@ async def main_async():
         await run_check_pr_command(args)
     elif args.command == "metrics":
         await run_metrics_command(args)
+    elif args.command == "backfill-prs":
+        await run_backfill_prs_command(args)
     else:
         logger.error(f"未知命令: {args.command}")
 

@@ -563,6 +563,7 @@ __all__ = [
     "remember_rejection",
     "remember_pr_state",
     "refresh_pr_states",
+    "backfill_from_history",
     "refresh_rejection_reasons",
     "learned_rejection_reasons",
     "repo_memory",
@@ -648,6 +649,68 @@ def refresh_pr_states(
                 pass
             updated += 1
     return {"checked": checked, "updated": updated, "error": first_error}
+
+
+def backfill_from_history(limit: int = 50, root: Optional[Path] = None) -> Dict[str, Any]:
+    """把旧账本 / 日志里出现过、但没进记忆的 PR 补成 ``created`` 行。
+
+    为什么需要：``refresh_pr_states`` 只回查账本里 ``status == "created"`` 的仓库，
+    所以一个 PR 只要当初没被 ``remember_pr`` 记下来，就永远查不到它的合并/关闭结果，
+    既进不了价值指标的分母，也进不了反骚扰冷却。
+
+    搜索范围由 ``root`` 决定（默认项目根，测试可指向临时目录），覆盖
+    ``data/autopilot_pr_history.jsonl``、``data/*autopilot*.json`` 与日志里的 PR 地址。
+
+    幂等：``pr_url`` 已在记忆账本里出现过的直接跳过，重复运行不会重复写。
+    """
+    from . import pr_history  # 延迟导入，避免环形依赖
+
+    root = Path(root) if root is not None else _legacy_ledger_path().parent.parent
+    try:
+        saved = pr_history.collect_saved_pull_requests(root=root)
+    except Exception as exc:  # noqa: BLE001 - 回填是尽力而为
+        return {"found": 0, "backfilled": 0, "skipped": 0, "error": str(exc)}
+
+    known_urls = {
+        str(row.get("pr_url")).strip()
+        for row in _read_jsonl(memory_path())
+        if isinstance(row.get("pr_url"), str)
+    }
+    found = len(saved)
+    backfilled = 0
+    skipped = 0
+    for item in saved:
+        if backfilled >= max(0, int(limit)):
+            skipped += 1
+            continue
+        url = item.get("pr_url")
+        if not _valid_pr_url(url):
+            skipped += 1
+            continue
+        cleaned = url.strip()
+        if cleaned in known_urls:
+            skipped += 1
+            continue
+        repo = item.get("repo")
+        if not isinstance(repo, str) or "/" not in repo:
+            # 日志里只捞到 PR 地址时，从 URL 反推仓库，别让这条记录丢掉。
+            repo = _repo_from_url(cleaned)
+        if not isinstance(repo, str) or "/" not in repo:
+            skipped += 1
+            continue
+        _append(
+            memory_path(),
+            PRMemoryEntry(
+                repo=repo,
+                status="created",
+                pr_url=cleaned,
+                path=item.get("path") if isinstance(item.get("path"), str) else None,
+                typo=item.get("typo") if isinstance(item.get("typo"), str) else None,
+            ).as_dict(),
+        )
+        known_urls.add(cleaned)
+        backfilled += 1
+    return {"found": found, "backfilled": backfilled, "skipped": skipped, "error": None}
 
 
 def _kind_for_pr_url(pr_url: str) -> Optional[str]:
