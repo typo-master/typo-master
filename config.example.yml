@@ -10,14 +10,17 @@ github:
   rate_limit_delay: 1.0
 
 # LLM API Configuration (OpenAI compatible)
+# PR 标题/正文会调用这里配置的模型实时生成；语言由 CONTRIBUTING / PR 模板 /
+# README 自动判断（英文仓库默认英文，中文仓库用中文）。语气、长度、版式从仓库
+# 的 README、CONTRIBUTING 和最近已合并 PR 实时推断，不使用固定模板。
 llm:
-  enabled: false
+  enabled: true
   base_url: ${OPENAI_BASE_URL}  # e.g. https://api.openai.com or compatible gateway
   model: ${OPENAI_MODEL}        # e.g. gpt-5.4
   # DO NOT hardcode real api_key here. Prefer environment variable OPENAI_API_KEY.
   api_key: ${OPENAI_API_KEY}
-  timeout: 30
-  max_output_tokens: 300
+  timeout: 60
+  max_output_tokens: 1200
 
 # Spell Check Configuration
 spell:
@@ -35,6 +38,13 @@ pr:
   min_activity_score: 30
   validate_before_create: true
   include_detailed_description: true
+  # 2027-01-01 起：往**别人的**仓库提 PR 默认拒绝（自己的仓库按登录账号自动放行）。
+  # 原因见 docs/audits/2027-01-01-product-value.md：46 条旧模板 PR 只合并 5 条，
+  # 40 条被关里有 36 条维护者一句未说，还出现过 "account activity farming" 与
+  # "blocked user for a period"。确需合作的仓库请在这里逐个列，或运行
+  # `web3-typo-hunter optin-repo --target owner/repo --reason "..."`。
+  # 可以写 owner/repo，也可以只写 owner（放开该账号下全部仓库）。
+  allowed_external_repos: []
 
 # System Configuration
 system:
@@ -87,7 +97,7 @@ logging:
 
 # Permissions Configuration
 permissions:
-  global_remote_enabled: false  # 总开关：关闭时所有远程/高风险操作被拒绝
+  global_remote_enabled: false  # 总开关：关闭时拒绝 clone/push/创建 PR 等远程操作。本地写文件不受这个开关管制。
 
   git_clone: false
   git_fetch: false
@@ -109,7 +119,7 @@ permissions:
   issue_close: false
 
   fs_read: true
-  fs_write: false
+  fs_write: true  # 本地纠正落盘。总开关关闭时仍允许；改成 false 才会拒绝写文件。
   fs_delete: false
 
   shell_run: false
@@ -121,19 +131,28 @@ permissions:
   llm_request: true
 
 # Agent runtime provider — 决定 chat() 走哪条链路
+# Repo memory & blocklist — 见 src/web3_typo_hunter/core/repo_progress.py /
+# repo_blocklist.py。进度和屏蔽名单都是本机 JSONL 账本（data/ 下，gitignored），
+# 也可用 CLI：block-repo / unblock-repo / blocked-repos。
+
 agent:
-  # legacy: 现有 OpenAI-compatible llm_client 单次补全 + 硬编码 skill 路由
-  # claude_sdk: Claude Agent SDK 驱动的 agentic loop（tool use + 流式）
-  provider: legacy
+  # agentic（默认）: TypoMasterAgent + Claude Agent SDK 驱动的 agentic loop（tool use + 流式）
+  # legacy: 现有 OpenAI-compatible llm_client 单次补全 + 硬编码 skill 路由（回退用）
+  # claude_sdk / typo_master_agent 是 agentic 的旧写法，仍兼容
+  provider: agentic
   claude_sdk:
-    # SDK 驱动本机 claude CLI（见 ANTHROPIC_API_KEY），model 可空则用 CLI 默认
+    # model 留空 → 用上面 llm.model
     model: ""
     # agent loop 最大轮数（对应真实 SDK 的 max_turns，非 token 上限）
-    max_turns: 3
+    max_turns: 8
     # 是否允许 SDK 自主调用工具（false 时退化为纯对话）
     allow_tools: true
     # 权限模式：default / acceptEdits / plan / bypassPermissions / dontAsk / auto
     permission_mode: "default"
+    # Anthropic 兼容端点与凭据；留空则用 llm.base_url / llm.api_key / 进程环境变量
+    # SDK 子进程绝不依赖 shell 里的 claude CLI 登录态（PM2 下没有）
+    base_url: ""
+    api_key: ""
 
 # Custom Configuration
 custom:

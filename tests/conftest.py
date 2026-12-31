@@ -19,6 +19,15 @@ import subprocess
 from pathlib import Path
 from unittest.mock import Mock, patch, MagicMock, AsyncMock
 
+# 提交范围闸门默认对「别人的仓库」拒绝（见 contribution_scope）。测试里用固定的
+# 假登录名 + 空 opt-in 账本，避免依赖本机 `gh auth token` 的真实账号与真实账本；
+# 需要测陌生仓拒绝的用例自己覆盖 TYPOMASTER_GITHUB_LOGIN 为空的情况。
+os.environ.setdefault("TYPOMASTER_GITHUB_LOGIN", "test-user")
+os.environ.setdefault(
+    "TYPOMASTER_CONTRIBUTION_OPTIN",
+    os.path.join(tempfile.gettempdir(), "typomaster-test-optin.jsonl"),
+)
+
 # Module-level mocks - set up BEFORE any app imports
 # Create mock runtime
 _mock_agent_runtime = MagicMock()

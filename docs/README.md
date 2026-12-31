@@ -21,7 +21,9 @@
 
 ## guides
 
-（暂无；使用/部署指南暂时在根目录，如 `DEPLOY_LANDUI_001.md`、`AGENT_USAGE_GUIDE.md`）
+- [提交范围：默认只碰自己的仓库 2027-01-01](guides/2027-01-01-contribution-scope.md) — 陌生仓默认拒绝、判定码与优先级、opt-in 与 `pr.allowed_external_repos` 放行方式、CLI 用法与 fail-closed 边界
+
+（其余使用/部署指南暂时在根目录，如 `DEPLOY_LANDUI_001.md`、`AGENT_USAGE_GUIDE.md`）
 
 ## notes
 

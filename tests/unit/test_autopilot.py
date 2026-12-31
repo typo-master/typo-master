@@ -32,6 +32,14 @@ def _isolate_saved_pr_history(tmp_path, monkeypatch):
 
     monkeypatch.setattr(history, "LEDGER_PATH", tmp_path / "autopilot_pr_history.jsonl")
     monkeypatch.setattr(history, "DOC_PATH", tmp_path / "saved-pr-history.md")
+    # 2027-01-01 起，往别人的仓库提 PR 默认被拒（见 contribution_scope）。这些用例
+    # 测的是 autopilot 的行为而不是归属策略，所以显式把夹具里的 owner 加入白名单；
+    # 归属策略本身在 test_contribution_scope.py 里单独验证。
+    import src.web3_typo_hunter.core.contribution_scope as scope
+
+    monkeypatch.setattr(scope, "allowed_external_repos",
+                        lambda: ["acme", "sample", "other", "magic-wormhole",
+                                 "kaosat-dev", "bot"])
     product_log = logging.getLogger("web3_typo_hunter")
     detached = [handler for handler in list(product_log.handlers) if isinstance(handler, logging.FileHandler)]
     for handler in detached:

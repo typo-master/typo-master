@@ -7,6 +7,7 @@ PR Quality Gate — 提交前的最后一道硬校验，专门用来挡住垃圾
 3. **低价值仓库**：星标太少、刚被拒过、已经堆了待评审 PR
 4. **重复**：同仓库同文件同错词已经提过
 5. **文案像模板**：夹带 AI/致谢/“祝项目越来越好”之类
+6. **碰了不该碰的仓库**：别人名下且未显式 opt-in（默认拒绝，见 ``contribution_scope``）
 
 本模块把这些做成**结构化判定**，返回 ``{ok, code, reasons, metrics}``。
 所有 PR 提交路径（typo / bug / security / issue / 翻译 / agent 工具）在
@@ -27,6 +28,7 @@ DUPLICATE = "duplicate"
 TEMPLATED_COPY = "templated_copy"
 RECENTLY_REJECTED = "recently_rejected"
 TOO_MANY_PENDING = "too_many_pending"
+FOREIGN_REPO = "foreign_repo"  # 别人名下的仓库且未显式 opt-in（2027-01-01 起默认拒绝）
 
 # 默认阈值（可从 config.yml 的 pr 段覆盖）。
 DEFAULT_MIN_TYPOS_FOR_PR = 3
@@ -223,6 +225,24 @@ def _repo_gate_reason(repo: str) -> Optional[tuple]:
     return RECENTLY_REJECTED, reason
 
 
+def _scope_gate_reason(repo: str, *, login: Optional[str] = None) -> Optional[tuple]:
+    """查 ``contribution_scope`` 的「允不允许碰这个仓库」，返回 ``(code, reason)``。
+
+    这是 2027-01-01 审计后的默认收紧：别人的仓库必须显式 opt-in，自己的仓库
+    直接放行。判定失败一律视为「不放行」（fail closed）——往陌生仓提交是不可逆
+    的外向操作，宁可少提一条，也不能在身份/名单读取异常时漏出去。
+    """
+    try:
+        from . import contribution_scope
+
+        decision = contribution_scope.check_contributable(repo, login=login)
+    except Exception as exc:  # pragma: no cover - 名单损坏时应拒绝而不是放行
+        return FOREIGN_REPO, f"无法判定是否允许向该仓库提交：{exc}"
+    if decision.allowed:
+        return None
+    return FOREIGN_REPO, decision.reason
+
+
 def check_candidate(
     *,
     kind: str,
@@ -238,12 +258,16 @@ def check_candidate(
     min_typos_for_pr: Optional[int] = None,
     min_stars_for_pr: Optional[int] = None,
     repo_gate: bool = False,
+    contribution_login: Optional[str] = None,
 ) -> QualityVerdict:
     """对一次**尚未提交**的 PR 候选做静态校验（不查 GitHub，纯本地判定）。
 
-    默认只做“这次改动本身值不值得提”。``repo_gate=True`` 时额外调用
-    ``pr_memory.should_skip_repo`` 把拉黑 / 冷却 / 待评审堆积也纳入判定，
-    这样任何新调用方都不会因为忘了调 ``should_skip_repo`` 而重开骚扰。
+    默认只做“这次改动本身值不值得提”。``repo_gate=True`` 时额外做两道仓库级判定：
+``pr_memory.should_skip_repo``（拉黑 / 冷却 / 待评审堆积）与
+``contribution_scope.check_contributable``（别人名下且未 opt-in 的仓库一律拒绝）。
+前者是「这个仓库还愿不愿意收我们」，后者是「我们允不允许碰这个仓库」，都必须在
+写 GitHub 之前拦住，任何新调用方都不该因为忘了单独调用而重开骚扰。
+``contribution_login`` 可传入当前登录名以免每次判定都打一次 ``/user``。
     """
     thresholds = _load_pr_thresholds()
     min_items = max(1, int(min_typos_for_pr if min_typos_for_pr is not None
@@ -259,13 +283,20 @@ def check_candidate(
     metrics.update(value_score(typos_fixed=typos_fixed, files_changed=files_changed,
                                stars=stars, changed_lines=changed_lines))
 
-    # 0. 仓库级拦截（拉黑 / 冷却 / 堆积），仅显式开启时生效
+    # 0. 仓库级拦截（能否碰这个仓库 / 拉黑 / 冷却 / 堆积），仅显式开启时生效
     gate_code = ""
     if repo_gate:
+        scoped = _scope_gate_reason(repo, login=contribution_login)
+        if scoped:
+            gate_code, scope_reason = scoped
+            reasons.append(scope_reason)
         gated = _repo_gate_reason(repo)
         if gated:
-            gate_code, gate_reason = gated
+            memory_code, gate_reason = gated
             reasons.append(gate_reason)
+            # 维护者说“别来了”优先于“我们本来就不该来”：
+            # 前者是对方明确表态，报告出来更需要被看见。
+            gate_code = memory_code or gate_code
 
     # 1. 改动太小；高星 + 2 处走替代通道
     if kind in {"typo", "typo_batch"}:
@@ -377,6 +408,7 @@ __all__ = [
     "TEMPLATED_COPY",
     "RECENTLY_REJECTED",
     "TOO_MANY_PENDING",
+    "FOREIGN_REPO",
     "DEFAULT_MIN_TYPOS_FOR_PR",
     "DEFAULT_MIN_STARS_FOR_PR",
     "DEFAULT_MAX_CHANGED_LINES",

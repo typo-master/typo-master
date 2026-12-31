@@ -8,6 +8,12 @@ import argparse
 import asyncio
 import json
 import sys
+from pathlib import Path
+
+# 直接运行本文件时，sys.path[0] 是 src/scripts，仓库根不在导入路径上。
+_ROOT = Path(__file__).resolve().parents[2]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
 
 from src.agents.coordinator_agent import CoordinatorAgent
 from src.agents.decision_agent import DecisionAgent
@@ -83,6 +89,86 @@ def parse_args():
     find_issues_parser.add_argument("--token", type=str, required=True, help="GitHub API令牌")
     find_issues_parser.add_argument("--repo", type=str, required=True, help="仓库完整名称 (owner/repo)")
     find_issues_parser.add_argument("--limit", type=int, default=30, help="最大 Issue 数量 (默认: 30)")
+
+    # 'autopilot' 子命令 - 搜索、扫描、可选提 PR，一条命令跑完
+    autopilot_parser = subparsers.add_parser(
+        "autopilot",
+        help="一条指令：搜索仓库、找达标错词并创建 pull request",
+        description="不加额外创建开关就会创建 pull request。--no-create-pr 显式关闭创建。",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    autopilot_parser.add_argument(
+        "--token",
+        type=str,
+        required=False,
+        help="GitHub API令牌。缺省依次读 GITHUB_TOKEN 和 gh auth token",
+    )
+    autopilot_parser.add_argument("--days", type=int, default=30, help="最近活动天数 (默认30)")
+    autopilot_parser.add_argument("--min-stars", type=int, default=50, help="最小星星数 (默认50)")
+    autopilot_parser.add_argument("--search-limit", type=int, default=10, help="候选仓库数量 (默认10)")
+    autopilot_parser.add_argument("--max-prs", type=int, default=1, help="单次最多创建的 PR 数 (默认1)")
+    autopilot_parser.add_argument("--min-score", type=float, default=0.0, help="最低易蹭度分数 (默认0)")
+    autopilot_parser.add_argument("--query", type=str, default="", help="自定义 GitHub 搜索，留空则不限 Web3 topic")
+    autopilot_parser.add_argument(
+        "--languages",
+        type=str,
+        default="Python,TypeScript,Go,Rust,JavaScript",
+        help="无 query/topic 时按这些语言搜索",
+    )
+    autopilot_parser.add_argument(
+        "--kinds",
+        type=str,
+        default="typo,issue,bug,security",
+        help="逗号分隔：typo,issue,translation,bug,security",
+    )
+    autopilot_parser.add_argument("--interval", type=int, default=0, help="大于 0 时按秒循环，直到中断")
+    autopilot_parser.add_argument("--max-runs", type=int, default=1, help="循环次数，0 表示一直跑")
+    autopilot_parser.add_argument(
+        "--create-pr",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="默认就会创建 pull request。--no-create-pr 显式关闭创建，不做远程写入",
+    )
+
+    # 'block-repo' / 'unblock-repo' / 'blocked-repos' — 用户级屏蔽名单
+    block_parser = subparsers.add_parser("block-repo", help="屏蔽一个仓库或组织，之后不再分析/提 PR")
+    block_parser.add_argument("--target", required=True, help="owner/repo，或 owner 表示整个组织")
+    block_parser.add_argument("--reason", default="", help="屏蔽原因")
+    block_parser.add_argument("--days", type=int, default=None, help="临时屏蔽天数；缺省为永久")
+
+    unblock_parser = subparsers.add_parser("unblock-repo", help="解除对仓库/组织的屏蔽")
+    unblock_parser.add_argument("--target", required=True, help="owner/repo 或 owner")
+
+    subparsers.add_parser("blocked-repos", help="列出当前生效的屏蔽项")
+
+    optin_parser = subparsers.add_parser(
+        "optin-repo",
+        help="显式允许向一个**别人的**仓库提 PR（默认对陌生仓一律拒绝）",
+    )
+    optin_parser.add_argument("--target", required=True, help="owner/repo")
+    optin_parser.add_argument("--reason", default="", help="为什么这个仓库值得提交")
+    optin_parser.add_argument("--days", type=int, default=None, help="有效期天数；缺省为长期")
+
+    optout_parser = subparsers.add_parser("optout-repo", help="撤销某个仓库的 opt-in")
+    optout_parser.add_argument("--target", required=True, help="owner/repo")
+
+    subparsers.add_parser("optin-repos", help="列出当前允许提交的外部仓库")
+
+    subparsers.add_parser(
+        "contribution-scope",
+        help="查看某个仓库是否允许提交（自己的仓放行；别人的仓需 opt-in）",
+    ).add_argument("--target", required=True, help="owner/repo")
+
+    quality_parser = subparsers.add_parser("check-pr", help="干跑 PR 质量闸门，判断这次改动会不会被拒")
+    quality_parser.add_argument("--kind", default="typo", help="typo/bug/security/issue/translation")
+    quality_parser.add_argument("--repo", required=False, default="", help="owner/repo")
+    quality_parser.add_argument("--path", default="", help="目标文件路径")
+    quality_parser.add_argument("--typos", type=int, default=0, help="修复的 typo 处数")
+    quality_parser.add_argument("--files", type=int, default=1, help="改动文件数")
+    quality_parser.add_argument("--stars", type=int, default=None, help="仓库星标")
+    quality_parser.add_argument("--title", default="", help="拟用 PR 标题")
+    quality_parser.add_argument("--body", default="", help="拟用 PR 正文")
+
 
     # 'find-contributions' 子命令 - 批量查找贡献机会
     find_contributions_parser = subparsers.add_parser("find-contributions", help="批量查找多个仓库的贡献机会")
@@ -214,6 +300,92 @@ async def run_llm_check_command():
         await agent.stop()
 
 
+async def run_check_pr_command(args):
+    """干跑质量闸门：这次改动会不会被判为垃圾 PR。"""
+    from src.web3_typo_hunter.core.pr_quality import check_candidate
+
+    verdict = check_candidate(
+        kind=args.kind, repo=args.repo, path=args.path,
+        typos_fixed=args.typos, files_changed=args.files,
+        stars=args.stars, title=args.title, body=args.body,
+        # 干跑即“如果现在提交”：能否碰这个仓库 / 拉黑 / 冷却 / 堆积一并算进去，
+        # 和真实提交同口径。
+        repo_gate=True,
+    )
+    payload = verdict.as_dict()
+    logger.info("PR 质量预检: %s", json.dumps(payload, ensure_ascii=False))
+    return payload
+
+
+async def run_block_repo_command(args):
+    """屏蔽一个仓库/组织：之后分析阶段即跳过。"""
+    from src.web3_typo_hunter.core.repo_blocklist import block
+
+    entry = block(args.target, reason=args.reason or None, days=args.days)
+    logger.info("已屏蔽: %s", json.dumps(entry, ensure_ascii=False))
+    return entry
+
+
+async def run_unblock_repo_command(args):
+    """解除屏蔽。"""
+    from src.web3_typo_hunter.core.repo_blocklist import unblock
+
+    removed = unblock(args.target)
+    logger.info("已解除屏蔽 %s（移除 %s 条）", args.target, removed)
+    return {"removed": removed}
+
+
+async def run_blocked_repos_command(args):
+    """列出当前屏蔽项。"""
+    from src.web3_typo_hunter.core.repo_blocklist import list_blocks
+
+    entries = list_blocks()
+    logger.info("当前屏蔽项 %s 条: %s", len(entries), json.dumps(entries, ensure_ascii=False))
+    return {"count": len(entries), "blocks": entries}
+
+
+async def run_optin_repo_command(args):
+    """显式允许向一个别人的仓库提 PR。"""
+    from src.web3_typo_hunter.core.contribution_scope import add_optin
+
+    entry = add_optin(args.target, reason=args.reason or None, days=args.days)
+    logger.info("已加入提交白名单: %s", json.dumps(entry, ensure_ascii=False))
+    return entry
+
+
+async def run_optout_repo_command(args):
+    """撤销某个仓库的 opt-in。"""
+    from src.web3_typo_hunter.core.contribution_scope import remove_optin
+
+    removed = remove_optin(args.target)
+    logger.info("已撤销 %s 的提交白名单（移除 %s 条）", args.target, removed)
+    return {"removed": removed}
+
+
+async def run_optin_repos_command(args):
+    """列出当前允许提交的外部仓库（opt-in 账本 + config 白名单）。"""
+    from src.web3_typo_hunter.core.contribution_scope import (
+        allowed_external_repos,
+        optin_path,
+        _read_jsonl,
+    )
+
+    entries = _read_jsonl(optin_path())
+    from_config = allowed_external_repos()
+    logger.info("opt-in %s 条（config 白名单 %s 条）: %s",
+                len(entries), len(from_config), json.dumps(entries, ensure_ascii=False))
+    return {"count": len(entries), "optin": entries, "config_allowlist": from_config}
+
+
+async def run_contribution_scope_command(args):
+    """判定某个仓库现在能不能提交。"""
+    from src.web3_typo_hunter.core.contribution_scope import check_contributable
+
+    decision = check_contributable(args.target)
+    logger.info("提交范围判定 %s: %s", args.target, json.dumps(decision.as_dict(), ensure_ascii=False))
+    return decision.as_dict()
+
+
 async def run_capabilities_command(args):
     """执行 capabilities 命令"""
     logger.info("=== Type Agent 能力矩阵 ===")
@@ -250,6 +422,25 @@ async def main_async():
         await run_find_issues_command(args)
     elif args.command == "find-contributions":
         await run_find_contributions_command(args)
+    elif args.command == "autopilot":
+        # 处理函数定义在本函数之后，延迟绑定，避免 NameError。
+        await globals()["run_autopilot_command"](args)
+    elif args.command == "block-repo":
+        await run_block_repo_command(args)
+    elif args.command == "unblock-repo":
+        await run_unblock_repo_command(args)
+    elif args.command == "blocked-repos":
+        await run_blocked_repos_command(args)
+    elif args.command == "optin-repo":
+        await run_optin_repo_command(args)
+    elif args.command == "optout-repo":
+        await run_optout_repo_command(args)
+    elif args.command == "optin-repos":
+        await run_optin_repos_command(args)
+    elif args.command == "contribution-scope":
+        await run_contribution_scope_command(args)
+    elif args.command == "check-pr":
+        await run_check_pr_command(args)
     else:
         logger.error(f"未知命令: {args.command}")
 
@@ -266,10 +457,6 @@ def main():
         import traceback
         traceback.print_exc()
         sys.exit(1)
-
-
-if __name__ == "__main__":
-    main()
 
 
 # ============================================================================
@@ -342,6 +529,47 @@ async def run_find_issues_command(args):
         await coordinator.stop()
 
 
+async def run_autopilot_command(args):
+    """搜索、评分、修 typo，并在显式要求时提 PR。"""
+    from src.web3_typo_hunter.core import ContributionOrchestrator, GitHubClient
+    from src.web3_typo_hunter.core.github_client import resolve_github_token
+
+    token = resolve_github_token(getattr(args, "token", None))
+    if not token:
+        logger.error("缺少 GitHub token：传 --token、设置 GITHUB_TOKEN，或先 gh auth login")
+        raise SystemExit(1)
+
+    if args.interval > 0:
+        from src.web3_typo_hunter.core.autopilot_loop import run_forever
+        logger.info("进入常驻循环 interval=%s max_runs=%s", args.interval, args.max_runs)
+        # 信号只能在主线程注册。放进线程池会在第一轮搜索前抛 ValueError 并退出。
+        run_forever(args)
+        return {"success": True, "loop": True}
+
+    kinds = [part.strip() for part in args.kinds.split(",") if part.strip()]
+    languages = [part.strip() for part in args.languages.split(",") if part.strip()]
+    logger.info(
+        "=== Autopilot === dry_run=%s days=%s min_stars=%s limit=%s max_prs=%s kinds=%s",
+        not args.create_pr, args.days, args.min_stars, args.search_limit, args.max_prs, kinds,
+    )
+    orch = ContributionOrchestrator(github_client=GitHubClient(token=token))
+    result = await asyncio.to_thread(
+        lambda: orch.run_autopilot(
+            days=args.days,
+            min_stars=args.min_stars,
+            search_limit=args.search_limit,
+            max_prs=args.max_prs,
+            create_pr=args.create_pr,
+            min_score=args.min_score,
+            query=args.query or None,
+            languages=languages,
+            kinds=kinds,
+        )
+    )
+    logger.info("Autopilot 结果: %s", json.dumps(result, ensure_ascii=False))
+    return result
+
+
 async def run_find_contributions_command(args):
     """执行 find-contributions 命令"""
     logger.info("=== 批量查找贡献机会 ===")
@@ -374,3 +602,7 @@ async def run_find_contributions_command(args):
 
     finally:
         await coordinator.stop()
+
+
+if __name__ == "__main__":
+    main()

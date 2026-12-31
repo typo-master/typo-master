@@ -43,7 +43,9 @@ def _isolated_memory(tmp_path, monkeypatch):
 def _verdict(**kwargs):
     defaults = dict(kind="typo", repo="acme/widget", path="README.md",
                     typos_fixed=5, files_changed=1, changed_lines=5, stars=500,
-                    title="Fix some typos", body="Corrects a few spelling mistakes.")
+                    title="Fix some typos", body="Corrects a few spelling mistakes.",
+                    # 阈值用例只关心改动本身；仓库范围另有一组用例覆盖。
+                    contribution_login="acme")
     defaults.update(kwargs)
     return check_candidate(**defaults)
 
