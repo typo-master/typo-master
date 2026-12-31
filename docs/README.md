@@ -5,6 +5,7 @@
 ## design
 
 - [核心指标：有价值的 PR 2026-12-30](design/2026-12-30-pr-quality-metric.md) — 产品唯一核心指标：定义、当前基线（46/46 too_small、扩词后过闸仓 2→26）、度量口径、提升路线图与后续需求约定（历史 PR 口径以 2027-01-01 审计为准：46 条 / 5 合并 / 10.9%）
+- [指标可见化 2027-01-01](design/2027-01-01-value-metrics.md) — 从 `prs_created` 改为合并率/负反馈率/静默关闭率/体量/重复提交；合并率分母只算已终结、空样本返回 `—`；`metrics` CLI 与 autopilot `gates` 汇报
 
 （其余设计类文档仍留在根目录，如 `SANDBOX_RUNTIME_DESIGN.md`、`PRD.md`）
 

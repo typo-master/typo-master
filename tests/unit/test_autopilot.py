@@ -693,6 +693,115 @@ def test_star_lookup_auth_failure_is_not_an_empty_result():
 
 
 @pytest.mark.unit
+def test_gate_stats_count_passed_and_blocked(monkeypatch):
+    """汇报必须区分「挡掉了垃圾」和「没找到东西」：run_autopilot 带出 gates。"""
+    import src.web3_typo_hunter.core.contribution_orchestrator as orch_mod
+
+    class Verdict:
+        def __init__(self, ok, code="", metrics=None):
+            self.ok = ok
+            self.code = code
+            self.reasons = [] if ok else ["synthetic rejection"]
+            self.metrics = metrics or {}
+
+    orch = ContributionOrchestrator(github_client=_GitHub())
+
+    def blocked(*, kind=None, repo=None, **kwargs):
+        return Verdict(False, code="too_small")
+
+    def passed(*, kind=None, repo=None, **kwargs):
+        return Verdict(True, metrics={"changed_lines": 4})
+
+    monkeypatch.setattr(orch_mod, "check_candidate", blocked)
+    orch._record_gate(blocked())
+    monkeypatch.setattr(orch_mod, "check_candidate", passed)
+    orch._record_gate(passed(), changed_lines=4)
+
+    assert orch._gate_stats["passed"] == 1
+    assert orch._gate_stats["blocked"] == 1
+    assert orch._gate_stats["codes"] == {"too_small": 1}
+    assert orch._gate_stats["changed_lines"] == 4
+
+
+@pytest.mark.unit
+def test_run_autopilot_resets_gate_stats_each_round(monkeypatch):
+    """上一轮的被挡数不能累计进这一轮。"""
+    import src.web3_typo_hunter.core.contribution_orchestrator as orch_mod
+
+    orch = ContributionOrchestrator(github_client=_GitHub())
+    orch._gate_stats = {"passed": 7, "blocked": 9, "codes": {"too_small": 9}, "changed_lines": 11}
+
+    def fake_known(*, create_pr=True, limit=5, min_stars=50, llm_client=None):
+        return {"success": True, "pr_created": False, "reason": "no in-threshold typo"}
+
+    monkeypatch.setattr(orch, "contribute_known_typos", fake_known)
+    monkeypatch.setattr(orch_mod, "refresh_pr_states", lambda github: {"checked": 0, "updated": 0})
+
+    result = orch.run_autopilot(kinds=["typo"], create_pr=False, search_limit=2, min_stars=50)
+
+    assert result["gates"] == {"passed": 0, "blocked": 0, "codes": {}, "changed_lines": 0}
+
+
+@pytest.mark.unit
+def test_autopilot_round_log_reports_gates(caplog):
+    """日志行要带候选/过闸/被挡/PR，否则 pm2 logs 里看不出这轮发生了什么。"""
+    import logging
+
+    import src.web3_typo_hunter.core.autopilot_loop as loop
+
+    line = loop._gate_line({
+        "candidates": 3, "prs_created": 1,
+        "gates": {"passed": 2, "blocked": 4, "codes": {"too_small": 3, "foreign_repo": 1}},
+    })
+    assert "候选 3" in line
+    assert "过闸 2" in line
+    assert "被挡 4" in line
+    assert "too_small=3" in line and "foreign_repo=1" in line
+    assert "PR 1" in line
+    assert loop._gate_line({}) == "候选 0 / 过闸 0 / 被挡 0 / PR 0"
+
+
+@pytest.mark.unit
+def test_shrink_carries_gate_stats(tmp_path):
+    """状态文件是运维唯一视图，gates 必须写进去。"""
+    import src.web3_typo_hunter.core.autopilot_loop as loop
+
+    shrunk = loop._shrink({
+        "success": True, "prs_created": 0, "candidates": 2, "attempted": 2,
+        "gates": {"passed": 0, "blocked": 2, "codes": {"foreign_repo": 2}, "changed_lines": 0},
+        "attempts": [],
+    })
+    assert shrunk["gates"]["blocked"] == 2
+    assert shrunk["gates"]["codes"] == {"foreign_repo": 2}
+
+
+@pytest.mark.unit
+def test_cli_metrics_prints_report(monkeypatch):
+    import asyncio
+
+    import src.web3_typo_hunter.core.value_metrics as metrics
+    from src.scripts.web3_typo_hunter_cli import run_metrics_command
+
+    monkeypatch.setattr(
+        metrics, "summarize",
+        lambda days=None: {"window_days": days, "prs": 2, "terminal": 2, "merged": 1,
+                           "rejected": 1, "blocked": 0, "pending": 0, "merge_rate": 0.5,
+                           "maintainer_negative_rate": None, "commented_rejections": 0,
+                           "silent_rejections": 1, "silent_rejection_rate": 0.5,
+                           "blocked_rate": 0.0, "duplicate_submissions": 0,
+                           "avg_files_changed": 1.0, "by_kind": {}, "by_month": {}},
+    )
+
+    class Args:
+        days = 90
+        json = False
+
+    result = asyncio.run(run_metrics_command(Args()))
+    assert result["merge_rate"] == 0.5
+    assert result["window_days"] == 90
+
+
+@pytest.mark.unit
 def test_create_pr_on_submits_one_file_and_stops_at_max_prs():
     github = _SearchGitHub([
         {"path": "A.md", "repository": {"full_name": "acme/a", "fork": False, "stargazers_count": 80}},

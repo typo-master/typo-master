@@ -181,6 +181,29 @@ class ContributionOrchestrator:
         self.workspace = workspace_manager or RepoWorkspaceManager(self.github)
         self.prs = pr_submitter or PRSubmitter(self.github, self.workspace)
         self.scorer = RepoScorer(self.github)
+        # 一轮里的闸门结果：提了多少候选、多少过闸、多少被挡、为什么被挡。
+        # 只在 run_autopilot 里重置；实例是单线程顺序使用的（run_forever 同步循环），
+        # 并发跑同一个实例会串味，届时需要改成每次运行传入独立的统计对象。
+        self._gate_stats: Dict[str, Any] = self._empty_gate_stats()
+
+    @staticmethod
+    def _empty_gate_stats() -> Dict[str, Any]:
+        return {"passed": 0, "blocked": 0, "codes": {}, "changed_lines": 0}
+
+    def _record_gate(self, verdict: Any, *, changed_lines: int = 0) -> None:
+        """记一次 ``check_candidate`` 的结果。
+
+        汇报只报 ``prs_created`` 时，"挡掉了 12 个垃圾候选"和"根本没找到候选"
+        看起来一样，无法判断该收紧还是扩词。这里把过闸/被挡/code 分布记下来。
+        """
+        stats = self._gate_stats
+        if getattr(verdict, "ok", False):
+            stats["passed"] += 1
+            stats["changed_lines"] += max(0, int(changed_lines or 0))
+            return
+        stats["blocked"] += 1
+        code = str(getattr(verdict, "code", "") or "unknown")
+        stats["codes"][code] = stats["codes"].get(code, 0) + 1
 
     # ------------------------------------------------------------------ #
     # Typo 蹭 PR（端到端）
@@ -463,6 +486,9 @@ class ContributionOrchestrator:
         """
         from ..discovery.repo_finder import RepoFinder
 
+        # 每轮重置闸门统计：这轮的结果不该被上一轮的数字污染。
+        self._gate_stats = self._empty_gate_stats()
+
         # 每轮开始前回查本账号过去 PR 的状态：merged/closed 写回记忆，
         # 被关闭的仓库自动进入冷却，下一轮选仓时跳过。
         if create_pr:
@@ -624,6 +650,9 @@ class ContributionOrchestrator:
             "attempted": len(attempts),
             "prs_created": prs_created,
             "max_prs": max_prs,
+            # 过程指标：过闸 / 被挡 / 被挡原因 / 通过候选的预计体量。
+            # 只报 prs_created 时「挡掉了多少垃圾」和「压根没找到」无法区分。
+            "gates": dict(self._gate_stats),
             "error": "; ".join(errors) if errors else None,
             "attempts": attempts,
         }
@@ -1272,6 +1301,7 @@ class ContributionOrchestrator:
         )
         if suspicious:
             verdict = _append_suspicion(verdict, suspicious)
+        self._record_gate(verdict, changed_lines=total_changed)
         if not verdict.ok:
             logger.info("PR 质量闸门拒绝聚合提交 %s/%s: %s", owner, repo, "; ".join(verdict.reasons))
             return {
@@ -1377,6 +1407,7 @@ class ContributionOrchestrator:
             body=content_model.body,
             repo_gate=True,
         )
+        self._record_gate(verdict, changed_lines=diff["changed_lines"])
         if not verdict.ok:
             logger.info("PR 质量闸门拒绝 %s/%s: %s", owner, repo, "; ".join(verdict.reasons))
             return {

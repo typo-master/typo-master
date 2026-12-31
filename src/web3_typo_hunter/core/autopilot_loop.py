@@ -100,6 +100,7 @@ def _run_forever(args: argparse.Namespace) -> None:
             logger.exception("autopilot 本轮失败: %s", exc)
             result = {"success": False, "error": str(exc)}
         _write_state({"run": runs, "finished_at": time.time(), "result": _shrink(result)})
+        logger.info("autopilot 第 %s 轮完成：%s", runs, _gate_line(result))
         if _STOP or (args.max_runs > 0 and runs >= args.max_runs):
             break
         if args.interval <= 0:
@@ -117,6 +118,23 @@ def _sleep(seconds: int) -> None:
 def _write_state(payload: Dict[str, Any]) -> None:
     STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
     STATE_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _gate_line(result: Dict[str, Any]) -> str:
+    """一轮的过程指标：候选 / 过闸 / 被挡（带 code）/ PR。
+
+    只打 prs_created 时，日志无法回答"这轮到底有没有找到东西、是不是全被闸门挡了"。
+    """
+    gates = result.get("gates") or {}
+    codes = gates.get("codes") or {}
+    broken_down = "、".join(f"{code}={count}" for code, count in sorted(codes.items()))
+    return (
+        f"候选 {result.get('candidates', 0)}"
+        f" / 过闸 {gates.get('passed', 0)}"
+        f" / 被挡 {gates.get('blocked', 0)}"
+        + (f"（{broken_down}）" if broken_down else "")
+        + f" / PR {result.get('prs_created', 0)}"
+    )
 
 
 def _memory_summary() -> Dict[str, Any]:
@@ -143,6 +161,9 @@ def _shrink(result: Dict[str, Any]) -> Dict[str, Any]:
         "candidates": result.get("candidates"),
         "attempted": result.get("attempted"),
         "prs_created": result.get("prs_created"),
+        # 过程指标：过闸/被挡/被挡原因。状态文件是运维唯一能看到的东西，
+        # 缺了它就只能盯着 prs_created 猜「是没找到还是全被挡了」。
+        "gates": result.get("gates"),
         "error": result.get("error"),
         "attempts": [
             {

@@ -159,6 +159,16 @@ def parse_args():
         help="查看某个仓库是否允许提交（自己的仓放行；别人的仓需 opt-in）",
     ).add_argument("--target", required=True, help="owner/repo")
 
+    metrics_parser = subparsers.add_parser(
+        "metrics",
+        help="打印 PR 价值指标（合并率/负反馈率/体量/重复提交），默认最近 90 天",
+    )
+    metrics_parser.add_argument(
+        "--days", type=int, default=90,
+        help="统计窗口天数；传 0 表示全量",
+    )
+    metrics_parser.add_argument("--json", action="store_true", help="输出原始 JSON")
+
     quality_parser = subparsers.add_parser("check-pr", help="干跑 PR 质量闸门，判断这次改动会不会被拒")
     quality_parser.add_argument("--kind", default="typo", help="typo/bug/security/issue/translation")
     quality_parser.add_argument("--repo", required=False, default="", help="owner/repo")
@@ -317,6 +327,18 @@ async def run_check_pr_command(args):
     return payload
 
 
+async def run_metrics_command(args):
+    """打印 PR 价值指标：合并率、维护者负反馈率、平均体量、重复提交。"""
+    from src.web3_typo_hunter.core import value_metrics
+
+    summary = value_metrics.summarize(days=args.days or None)
+    if getattr(args, "json", False):
+        logger.info(value_metrics.dumps(summary))
+    else:
+        logger.info(value_metrics.format_report(summary))
+    return summary
+
+
 async def run_block_repo_command(args):
     """屏蔽一个仓库/组织：之后分析阶段即跳过。"""
     from src.web3_typo_hunter.core.repo_blocklist import block
@@ -441,6 +463,8 @@ async def main_async():
         await run_contribution_scope_command(args)
     elif args.command == "check-pr":
         await run_check_pr_command(args)
+    elif args.command == "metrics":
+        await run_metrics_command(args)
     else:
         logger.error(f"未知命令: {args.command}")
 
