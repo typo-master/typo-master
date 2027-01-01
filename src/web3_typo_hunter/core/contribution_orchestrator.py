@@ -583,6 +583,14 @@ class ContributionOrchestrator:
                     "reason": classify_github_failure({"message": str(exc)}) or "code search failed",
                     "error": str(exc),
                 }
+            # 两条发现路径都没给出结论时（自有仓扫描无候选、全球搜索也没命中过阈值），
+            # 仍然报一条诚实的「没有可提交的候选」，而不是让它变成 None。
+            if result is None:
+                result = {
+                    "success": True,
+                    "pr_created": False,
+                    "reason": "no in-threshold typo",
+                }
             attempts.append({"repo": result.get("repo"), "kind": "typo", **result})
             if result.get("pr_created"):
                 prs_created += 1
@@ -865,6 +873,7 @@ class ContributionOrchestrator:
         limit: int = 5,
         min_stars: int = 50,
         llm_client: Any = None,
+        also_owned: bool = True,
     ) -> Dict[str, Any]:
         """用代码搜索定位文档里的明确错词，挑**价值最高**的一个仓库提 PR。
 
@@ -875,6 +884,34 @@ class ContributionOrchestrator:
 
         一个仓库只提一个 PR。候选仓的内容每个错词枚举一次（仓内搜索只记
         文件路径不取内容），确定处数后才纳入排序、才做查重与内容读取。
+
+        ``also_owned=True`` 时优先走 :meth:`contribute_owned_typos`（在自己的
+        可写仓里直接扫描），只有那边没给出候选才回退到全球搜索。原因见
+        :mod:`owned_repo_scan`：全球搜索的命中绝大多数是陌生仓，而陌生仓现在
+        一律被闸门拒绝（``foreign_repo``），只走搜索这条路产出会恒为 0。
+        """
+        if also_owned:
+            owned = self.contribute_owned_typos(
+                create_pr=create_pr, limit=limit, min_stars=min_stars, llm_client=llm_client,
+            )
+            if owned is not None:
+                return owned
+        return self._search_typo_candidates(
+            create_pr=create_pr, limit=limit, min_stars=min_stars, llm_client=llm_client,
+        )
+
+    def _search_typo_candidates(
+        self,
+        *,
+        create_pr: bool = True,
+        limit: int = 5,
+        min_stars: int = 50,
+        llm_client: Any = None,
+    ) -> Optional[Dict[str, Any]]:
+        """全球代码搜索路径（旧实现原样保留，作为自有仓扫描的兜底）。
+
+        返回 ``None`` 表示「这条路径没找到能提交的候选，交给调用方换一条路」；
+        返回 dict 表示已经有结论（成功、干跑、被查重、凑不够阈值等）。
         """
         import re
 
@@ -1000,13 +1037,158 @@ class ContributionOrchestrator:
                 }
             return {"success": True, "pr_created": False, "reason": "no in-threshold typo"}
 
-        # 3. 按价值从高到低；任一个提交成功即结束（一个仓库一个 PR）。
-        #    这里用 rank_score 而不是 value_score：value_score 只看这一批改动的
-        #    体量，不看仓级战绩（被合并过的仓更可能再被接受、被拒过的仓更可能再被关），
-        #    而 rank_score 已经把战绩算进去了。两键同用时先比排序分，再比体量分。
+        # 3. 候选已定：交给共用的提交收尾（查重 → 聚合 → 闸门 → 提交）。
+        #    自有仓扫描路径走的是同一段收尾，所以两边的防重复与闸门口径必然一致。
+        return self._submit_typo_candidates(
+            candidates, create_pr=create_pr, llm_client=llm_client,
+        )
+
+    def _workable_writable_repos(
+        self, *, limit: int, min_stars: int, create_pr: bool,
+    ) -> List[str]:
+        """按价值挑出「这轮值得扫」的可写仓（已过用户屏蔽与 PR 记忆拦截）。
+
+        先取全量可写清单（按近期活跃排序），再按战绩/星标重排；``min_stars`` 只用来
+        砍掉明显无人问津的仓（0 星的自己仓不能一刀切掉：目录仓、实验仓也常被读）。
+        """
+        from . import contributable_repos
+
+        # 先解析一次清单（有缓存时零成本）：``ranked_writable_repos`` 排序用的是
+        # 「最近一次清单」，没解析过就只会拿到空列表。
+        contributable_repos.list_writable_repos(self.github)
+        # 多扫一些再筛：清单前段的仓可能全部被屏蔽或冷却挡掉。
+        wanted = max(4, int(limit) * 3)
+        names = contributable_repos.ranked_writable_repos(limit=wanted)
+        picked: List[str] = []
+        for name in names:
+            full = str(name or "")
+            if "/" not in full:
+                continue
+            block = blocked_reason(full)
+            if block:
+                logger.info("跳过被屏蔽的仓库: %s (%s)", full, block)
+                continue
+            skip_reason = should_skip_repo(full, create_pr=create_pr)
+            if skip_reason:
+                logger.info("跳过 %s：%s", full, skip_reason)
+                continue
+            stars = (contributable_repos.writable_repo_stars() or {}).get(full.lower())
+            if min_stars and stars and stars < min_stars:
+                continue
+            picked.append(full)
+            if len(picked) >= max(1, int(limit)):
+                break
+        return picked
+
+    def contribute_owned_typos(
+        self,
+        *,
+        create_pr: bool = True,
+        limit: int = 5,
+        min_stars: int = 50,
+        llm_client: Any = None,
+    ) -> Optional[Dict[str, Any]]:
+        """在自己的可写仓里扫描错词（:mod:`owned_repo_scan`），有候选就提交。
+
+        为什么需要这条路径：全球代码搜索的命中绝大多数是陌生仓，而陌生仓一律被
+        闸门拒绝，于是「发现侧越努力、产出越恒等于 0」。改为先在自己能写的仓里找，
+        候选天然可提交。
+
+        返回 ``None`` 表示这条路径没有产出（清单拿不到 / 扫描无命中 / 都不够阈值），
+        由调用方回退全球搜索；返回 dict 表示已有结论。
+        """
+        from .contributable_repos import writable_check_disabled
+        from .owned_repo_scan import scan_writable_repos
+
+        if writable_check_disabled():
+            return None
+        repos = self._workable_writable_repos(
+            limit=limit, min_stars=min_stars, create_pr=create_pr
+        )
+        if not repos:
+            logger.info("自有仓扫描：没有可扫的可写仓")
+            return None
+
+        known = tuple(self.KNOWN_TYPOS)
+        scans = scan_writable_repos(
+            repos, known_typos=known, client=self.github,
+            max_repos=max(1, int(limit)), filters_for=self._typo_count_filters,
+        )
+        hits = [scan for scan in scans if scan.estimated_typos]
+        if not hits:
+            for scan in scans:
+                if scan.error:
+                    logger.debug("自有仓扫描 %s：%s", scan.repo, scan.error)
+            return None
+
+        candidates = [scan.as_candidate() for scan in hits]
+        candidates = rank_typo_candidates(candidates)
+        candidates.sort(key=lambda c: (-c["value_score"], c["repo"]))
+
+        submitted = self._submit_typo_candidates(
+            candidates, create_pr=create_pr, llm_client=llm_client
+        )
+        if submitted is None:
+            return None
+        submitted.setdefault("discovery", "owned_repo_scan")
+        submitted["scanned_repos"] = len(repos)
+        if submitted.get("repo") and not submitted.get("pr_created"):
+            record_progress(
+                str(submitted["repo"]), "typo",
+                "attempted" if submitted.get("success") else "analyzed",
+                note=str(submitted.get("reason") or "")[:200],
+            )
+        return submitted
+
+    def _typo_count_filters(self, text: str) -> "tuple[Any, Any]":
+        """给 ``owned_repo_scan`` 的计数回调：与替换阶段同一套过滤口径。
+
+        围栏区间在这里只算一遍（每个文件一次），而不是每命中一处重算一次。
+        """
+        fences = self._fenced_ranges(text)
+        return (
+            lambda body, pos: self._pos_in_ranges(fences, pos),
+            self._typo_hit_is_path_like,
+        )
+
+    def _submit_typo_candidates(
+        self,
+        candidates: List[Dict[str, Any]],
+        *,
+        create_pr: bool,
+        llm_client: Any = None,
+    ) -> Optional[Dict[str, Any]]:
+        """共用的提交收尾：按价值排序 → 查重 → 聚合修复 → 闸门 → 提交一个 PR。
+
+        ``candidates`` 每项需要 ``repo`` / ``owner`` / ``repo_name`` / ``stars`` /
+        ``files``（``{路径: {错词: 处数}}``）/ ``estimated_typos`` 与排序分
+        （``rank_score`` 或 ``value_score``）。
+
+        返回 ``None`` 表示「一个候选都没提交成功」（调用方可换一条发现路径）；
+        返回 dict 表示有明确结论（成功 / 干跑 / 被查重 / 凑不够阈值 / 硬错误）。
+        """
+        declined = rejected_repos()
+        min_items = self._min_typos_per_pr()
+        import re  # 收尾阶段用词边界复核错词是否真的出现（原实现也在局部 import）
+        # 仓级战绩只读一次账本：查重挡掉部分文件后要重算价值分，两处都得用它。
+        try:
+            from . import pr_memory as _pr_memory
+
+            repo_outcomes = _pr_memory.outcome_by_repo()
+        except Exception as exc:  # pragma: no cover - 账本损坏不影响排序
+            logger.debug("读取仓级战绩失败，按无战绩排序: %s", exc)
+            repo_outcomes = {}
+        # 维护者拒绝只跳过该仓库。本轮没有提交成功时，把拒绝原因带回，
+        # 不能让后面某个错词的「没有命中」把这次拒绝盖成成功。
+        rejection_seen: Optional[Dict[str, Any]] = None
+        # 找到却被自己筛掉的最后一个候选：返回它，账本里才看得见
+        # 「试过 bpocallaghan 但只凑到 2 处」而不是一条 repo=null 的空记录。
+        skipped_seen: Optional[Dict[str, Any]] = None
         duplicate_seen: Optional[Dict[str, Any]] = None
         for candidate in sorted(
-            candidates, key=lambda c: (-c["rank_score"], -c["value_score"], c["repo"])
+            candidates,
+            key=lambda c: (-float(c.get("rank_score") or 0.0),
+                           -float(c.get("value_score") or 0.0), c["repo"]),
         ):
             owner, repo, full = candidate["owner"], candidate["repo_name"], candidate["repo"]
             stars = candidate["stars"]
@@ -1182,7 +1364,8 @@ class ContributionOrchestrator:
             return duplicate_seen
         if skipped_seen is not None:
             return skipped_seen
-        return {"success": True, "pr_created": False, "reason": "no in-threshold typo"}
+        # 一个候选都没提交成功：交给调用方决定是换一条发现路径还是收工。
+        return None
 
     def _remember_created_pr(self, repo: str, submitted: Dict[str, Any]) -> None:
         """把新建 PR 写进记忆库，用于冷却与文案质量统计。"""

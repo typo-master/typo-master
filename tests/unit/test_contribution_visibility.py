@@ -5,11 +5,15 @@
 用户或 agent「这个账号实际碰不了哪些仓」，只能写一次提交代码、撞上闸门才知道。
 这组用例先钉住两件事：
 
-1. ``contribution_scope.describe`` 一次给出判定 + 开关全景（登录名是否解析、
-   opt-in / config 白名单有哪些），``check_contributable`` 的稳定码不变；
+1. ``contributable_repos.describe`` 一次给出判定 + 依据全景（登录名是否解析、
+   可写清单拿不拿到、是从哪来的），``contribution_scope`` 的稳定码不变；
 2. ``check_candidate(repo_gate=True)`` 对「明确不可碰」的仓库返回具体 reason_code
    —— 被用户拉黑是 ``blocked_by_user``，被维护者拒过是 ``blocked_by_maintainer``，
    不再是笼统的 ``foreign_repo``。
+
+本文件默认打开离线开关（``TYPOMASTER_WRITABLE_CHECK=1``），让判定退回 opt-in
+口径：这里测的是 reason code 与可见性，push 权限判定本身由
+``test_contributable_repos.py`` 单独验证。
 """
 
 import pytest
@@ -42,6 +46,14 @@ def _isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(pr_quality, "_load_pr_thresholds",
                         lambda: {"min_typos_for_pr": 3, "min_stars_for_pr": 100})
     monkeypatch.setattr(contribution_scope, "allowed_external_repos", lambda: [])
+    # 2027-01-02 起闸门的归属判据换成 GitHub 真实 push 权限：本文件测的是
+    # opt-in 判据与 reason code，关掉 push 权限查询退回 opt-in，单测不触网。
+    import src.web3_typo_hunter.core.contributable_repos as contributable
+
+    monkeypatch.setenv(contributable.ENV_DISABLE, "1")
+    monkeypatch.delenv(contributable.ENV_WRITABLE_LIST, raising=False)
+    contributable.reset_writable_cache()
+    contributable.reset_push_cache()
     reset_login_cache()
 
 
@@ -204,6 +216,13 @@ def api_client(client, monkeypatch):
     """登录态客户端 + 把「我是谁」固定成 cc11001100，不读本机 gh 账号。"""
     monkeypatch.setenv(contribution_scope.LOGIN_ENV, "cc11001100")
     monkeypatch.setattr(contribution_scope, "allowed_external_repos", lambda: [])
+    # 同上：本组用例只验证响应里有没有 contributable 表，不遍历真实仓库清单。
+    import src.web3_typo_hunter.core.contributable_repos as contributable
+
+    monkeypatch.setenv(contributable.ENV_DISABLE, "1")
+    monkeypatch.delenv(contributable.ENV_WRITABLE_LIST, raising=False)
+    contributable.reset_writable_cache()
+    contributable.reset_push_cache()
     reset_login_cache()
     return client
 
@@ -223,7 +242,11 @@ def test_workflow_response_carries_contributable_table(api_client):
     assert entry["allowed"] is True
     assert entry["code"] == OWN_REPO
     assert entry["switches"]["login"] == "cc11001100"
-    assert "optin_path" in entry["switches"]
+    # 判定依据是否完整、清单从哪来，必须在响应里说清：前端要能区分
+    # 「确认不可写」与「拿不到清单所以不确定」。
+    assert entry["switches"]["writable_known"] is False
+    assert entry["switches"]["writable_source"] == "disabled"
+    assert table["writable_source"] == "disabled"
 
 
 @pytest.mark.unit

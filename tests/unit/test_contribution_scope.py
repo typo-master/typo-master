@@ -38,6 +38,16 @@ def _isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(pr_quality, "_load_pr_thresholds",
                         lambda: {"min_typos_for_pr": 3, "min_stars_for_pr": 100})
     monkeypatch.setattr(contribution_scope, "allowed_external_repos", lambda: [])
+    # 2027-01-02 起闸门的归属判据换成 GitHub 真实 push 权限（contributable_repos）。
+    # 本文件测的是 opt-in 判据本身，所以关掉 push 权限查询让它退回 opt-in；
+    # 否则每条用例都会真的去翻 /user/repos（生产账号 3000+ 仓、上百秒），
+    # 且本机 token 对 acme/widget 这类夹具仓的真实权限会左右断言。
+    import src.web3_typo_hunter.core.contributable_repos as contributable
+
+    monkeypatch.setenv(contributable.ENV_DISABLE, "1")
+    monkeypatch.delenv(contributable.ENV_WRITABLE_LIST, raising=False)
+    contributable.reset_writable_cache()
+    contributable.reset_push_cache()
     reset_login_cache()
 
 

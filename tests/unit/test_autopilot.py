@@ -40,6 +40,17 @@ def _isolate_saved_pr_history(tmp_path, monkeypatch):
     monkeypatch.setattr(scope, "allowed_external_repos",
                         lambda: ["acme", "sample", "other", "magic-wormhole",
                                  "kaosat-dev", "bot"])
+    # 2027-01-02 起归属判据换成 GitHub 的真实 push 权限（见 contributable_repos）。
+    # 这些用例测的是 autopilot 的行为而不是归属策略，所以关掉 push 权限查询，
+    # 判定退回 opt-in 白名单（即上面的 owner 列表）；归属策略本身在
+    # test_contributable_repos.py 里单独验证。关掉还有一个好处：单测不会真的去
+    # 打 /user/repos（生产账号 3000+ 仓、几十页、上百秒）。
+    import src.web3_typo_hunter.core.contributable_repos as contributable
+
+    monkeypatch.setenv(contributable.ENV_DISABLE, "1")
+    monkeypatch.delenv(contributable.ENV_WRITABLE_LIST, raising=False)
+    contributable.reset_writable_cache()
+    contributable.reset_push_cache()
     product_log = logging.getLogger("web3_typo_hunter")
     detached = [handler for handler in list(product_log.handlers) if isinstance(handler, logging.FileHandler)]
     for handler in detached:
@@ -2121,3 +2132,198 @@ def test_known_typo_skips_repo_that_only_got_rejected(monkeypatch):
     )
 
     assert result["repo"] == "acme/clean"
+
+
+# --------------------------------------------------------------------------- #
+# 自有仓扫描路径（2027-01-02 新增）：发现侧从「全球搜索碰运气」改为「先扫可写仓」
+# --------------------------------------------------------------------------- #
+
+class _OwnedGitHub(_SearchGitHub):
+    """可写仓扫描用的假客户端：git trees 只给 README，文件内容可指定。"""
+
+    def __init__(self, docs=None, *, file_text="Please recieve this update.\n", stars=300):
+        super().__init__([])
+        self.docs = docs if docs is not None else ["README.md"]
+        self.file_text = file_text
+        self.stars = stars
+        self.tree_calls = []
+
+    def get_repository(self, owner, repo):
+        info = self.repos.get(f"{owner}/{repo}")
+        if isinstance(info, dict):
+            return info
+        return {"full_name": f"{owner}/{repo}", "stargazers_count": self.stars,
+                "default_branch": "main", "permissions": {"push": True}}
+
+    def _make_request(self, method, url, **kwargs):
+        self.tree_calls.append(url)
+        if "git/trees" not in url:
+            return {}
+        return {"truncated": False,
+                "tree": [{"path": path, "type": "blob"} for path in self.docs]}
+
+    def get_file_content(self, owner, repo, path):
+        self.fetched.append(f"{owner}/{repo}:{path}")
+        return self.file_text
+
+
+@pytest.fixture
+def _writable(monkeypatch):
+    """注入「这些仓我们确实有写权限」并清掉进程内缓存，隔离每条用例。"""
+    import src.web3_typo_hunter.core.contributable_repos as contributable
+
+    def _inject(repos):
+        monkeypatch.setenv(contributable.ENV_WRITABLE_LIST, ",".join(repos))
+        # autouse 夹具默认关掉了 push 权限查询（走 opt-in 白名单）。这里要测的是
+        # 「根据可写清单扫描自有仓」，得把它打开，否则整条自有仓路径根本不参与。
+        monkeypatch.delenv(contributable.ENV_DISABLE, raising=False)
+        contributable.reset_writable_cache()
+        contributable.reset_push_cache()
+
+    yield _inject
+    contributable.reset_writable_cache()
+    contributable.reset_push_cache()
+
+
+@pytest.mark.unit
+def test_owned_scan_goes_straight_to_submit_without_global_search(monkeypatch, _writable):
+    """自有仓命中 → 直接使用提交收尾通道：不跑 36 次 code search，也不触网。"""
+    _writable(["acme/todo"])
+    # 854 星走组合阈值的高星替代通道：2 处就够（与闸门同一口径，见 meets_bundle_threshold）
+    github = _OwnedGitHub(file_text="3. Recieve object/model\n4. recieve this update\n", stars=854)
+    search_calls = []
+
+    def counting_search(query, per_page=10):
+        search_calls.append(query)
+        return {"items": []}
+
+    github.search_code = counting_search
+    calls, create_fork, create_branch, put_file, create_pull_request = _writes()
+    github.create_fork = create_fork
+    github.create_branch = create_branch
+    github.put_file = put_file
+    github.create_pull_request = create_pull_request
+    # autouse 夹具把阈值调成 1；显式用生产阈值 3 才验证得到「2 处也走提交」
+    monkeypatch.setenv("PR_MIN_TYPOS", "3")
+
+    result = ContributionOrchestrator(github_client=github).contribute_known_typos(
+        create_pr=True, limit=2, min_stars=50
+    )
+
+    assert result["discovery"] == "owned_repo_scan"
+    assert result["repo"] == "acme/todo"
+    assert result["typos_fixed"] == 2
+    assert result["pr_created"] is True
+    assert calls["fork"] == calls["put"] == calls["pr"] == 1
+    # 发现侧根本没有发起全球搜索：这是本轮「打通」的核心。
+    assert search_calls == []
+    assert github.tree_calls and "git/trees" in github.tree_calls[0]
+
+
+@pytest.mark.unit
+def test_owned_scan_falls_back_to_global_search_when_no_hit(monkeypatch, _writable):
+    """自有仓没有命中 → 回退全球搜索，不能因为一条路径空手就整轮收工。"""
+    _writable(["acme/clean"])
+    github = _OwnedGitHub(file_text="no typos around here\n")
+    github.items = [{"path": "OK.md", "repository": {
+        "full_name": "acme/ok", "fork": False, "stargazers_count": 80}}]
+
+    def search(query, per_page=10):
+        if "recieve" not in query:
+            return {"items": []}
+        return {"items": github.items}
+
+    def content(owner, repo, path):
+        # 自有仓（acme/clean）干净、全球搜索命中的 acme/ok 有错词：
+        # 这样才验证得到「第一条路径空手 → 回退搜索」。
+        github.fetched.append(f"{owner}/{repo}:{path}")
+        return "no typos around here\n" if repo == "clean" else "Please recieve this update.\n"
+
+    def file_meta(owner, repo, path):
+        # ``_count_typos_in_files`` 走的是 ``get_file``（带 sha 的元信息），
+        # 与取正文的 ``get_file_content`` 是两条通道，这里都要按仓区分。
+        return {"text": content(owner, repo, path), "sha": "abc"}
+
+    github.search_code = search
+    github.get_file_content = content
+    github.get_file = file_meta
+
+    result = ContributionOrchestrator(github_client=github).contribute_known_typos(
+        create_pr=False, limit=2, min_stars=50
+    )
+
+    assert result["success"] is True
+    assert result["repo"] == "acme/ok"
+    assert "discovery" not in result
+
+
+@pytest.mark.unit
+def test_owned_scan_is_skipped_when_writable_check_disabled(monkeypatch):
+    """离线判定开关打开时（单测/无 token），整条自有仓路径不参与，直接走搜索。"""
+    import src.web3_typo_hunter.core.contributable_repos as contributable
+    import src.web3_typo_hunter.core.owned_repo_scan as owned
+
+    monkeypatch.setenv(contributable.ENV_DISABLE, "1")
+    calls = []
+
+    def boom(*args, **kwargs):  # pragma: no cover - 不该被调用
+        calls.append(args)
+        raise AssertionError("离线时不该扫描可写仓")
+
+    monkeypatch.setattr(owned, "scan_writable_repos", boom)
+    github = _SearchGitHub([
+        {"path": "OK.md", "repository": {"full_name": "acme/ok", "fork": False, "stargazers_count": 80}},
+    ])
+
+    result = ContributionOrchestrator(github_client=github).contribute_known_typos(
+        create_pr=False, limit=2, min_stars=50
+    )
+
+    assert calls == []
+    assert result["repo"] == "acme/ok"
+
+
+@pytest.mark.unit
+def test_resolved_writable_list_reaches_ranking(monkeypatch, _writable):
+    """清单必须由编排层自己解析一次，否则顺序按价值挑仓时会拿到空列表（静默空跑）。"""
+    import src.web3_typo_hunter.core.contributable_repos as contributable
+    from src.web3_typo_hunter.core.contribution_orchestrator import ContributionOrchestrator as Orch
+
+    _writable([])  # 清掉缓存，但把 env 注入成空清单会被当作「已知为空」
+    monkeypatch.delenv(contributable.ENV_WRITABLE_LIST, raising=False)
+
+    def fake_list(client=None, *, refresh=False):
+        contributable._WRITABLE_CACHE[:] = [{"acme/todo"}]
+        contributable._WRITABLE_SOURCE[:] = ["env"]
+        contributable._WRITABLE_NAMES[:] = ["acme/todo"]
+        contributable._WRITABLE_STARS[:] = [{"acme/todo": 0}]
+        return {"acme/todo"}
+
+    monkeypatch.setattr(contributable, "list_writable_repos", fake_list)
+    picked = Orch(github_client=_OwnedGitHub())._workable_writable_repos(
+        limit=2, min_stars=0, create_pr=False
+    )
+    assert picked == ["acme/todo"]
+
+
+@pytest.mark.unit
+def test_owned_scan_and_search_share_the_same_submit_gate(monkeypatch, _writable):
+    """两条发现路径共用提交收尾：同一条查重拦法对自有仓候选同样生效。"""
+    _writable(["acme/taken"])
+    github = _OwnedGitHub(file_text="Please recieve this update.\n")
+    github.open_prs = {"acme/taken": [{"user": {"login": "bot"}}]}
+    calls, *_ = _writes()
+    github.create_fork = calls and (lambda owner, repo: (_ for _ in ()).throw(AssertionError("不该 fork"))
+                                       )
+    github.put_file = lambda *a, **k: (_ for _ in ()).throw(AssertionError("不该写文件"))
+    github.create_pull_request = lambda **k: (_ for _ in ()).throw(AssertionError("不该开 PR"))
+    github.create_branch = lambda *a, **k: True
+
+    result = ContributionOrchestrator(github_client=github).contribute_known_typos(
+        create_pr=True, limit=2, min_stars=50
+    )
+
+    assert result["success"] is True
+    assert result["pr_created"] is False
+    assert "already exists" in result["reason"]
+    assert result["repo"] == "acme/taken"

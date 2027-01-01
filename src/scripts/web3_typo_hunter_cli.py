@@ -156,8 +156,16 @@ def parse_args():
 
     subparsers.add_parser(
         "contribution-scope",
-        help="查看某个仓库是否允许提交（自己的仓放行；别人的仓需 opt-in）",
+        help="查看某个仓库是否允许提交（依据 GitHub 真实 push 权限，陌生仓默认拒绝）",
     ).add_argument("--target", required=True, help="owner/repo")
+
+    contributable_parser = subparsers.add_parser(
+        "contributable-repos",
+        help="列出命中 push 权限的可写仓 + 星标 + 历史战绩（只读，不提 PR）",
+    )
+    contributable_parser.add_argument("--limit", type=int, default=40, help="最多列出多少个仓")
+    contributable_parser.add_argument("--min-stars", type=int, default=0, help="只列至少这么多星的仓")
+    contributable_parser.add_argument("--json", action="store_true", help="输出原始 JSON")
 
     metrics_parser = subparsers.add_parser(
         "metrics",
@@ -531,12 +539,45 @@ async def run_optin_repos_command(args):
 
 
 async def run_contribution_scope_command(args):
-    """判定某个仓库现在能不能提交。"""
-    from src.web3_typo_hunter.core.contribution_scope import check_contributable
+    """判定某个仓库现在能不能提交（走 GitHub 真实 push 权限，不是 owner 名匹配）。"""
+    from src.web3_typo_hunter.core.contributable_repos import describe
 
-    decision = check_contributable(args.target)
-    logger.info("提交范围判定 %s: %s", args.target, json.dumps(decision.as_dict(), ensure_ascii=False))
-    return decision.as_dict()
+    described = describe(args.target)
+    logger.info("提交范围判定 %s: %s", args.target,
+                json.dumps(described["decision"], ensure_ascii=False))
+    logger.info("清单来源=%s，可写仓 %s 个（%s）", described["writable_source"],
+                described["writable_count"], json.dumps(_tier_text(), ensure_ascii=False))
+    return described
+
+
+def _tier_text() -> dict:
+    from src.web3_typo_hunter.core.contributable_repos import tiers
+
+    return tiers()
+
+
+async def run_contributable_repos_command(args):
+    """这一轮最值得看的可写仓：星标 + 历史战绩 + 清单来源，只读。"""
+    from src.web3_typo_hunter.core.contributable_repos import suggested_repos
+
+    view = suggested_repos(limit=args.limit, min_stars=args.min_stars)
+    if getattr(args, "json", False):
+        logger.info(json.dumps(view, ensure_ascii=False))
+        return view
+    source = view["source"]
+    if source in {"disabled", "error"}:
+        logger.info("可写清单不可用（来源=%s）：打开 TYPOMASTER_WRITABLE_CHECK 开关或配置 token 后重试。",
+                    source)
+        return view
+    logger.info("可写清单来源=%s，共 %s 个仓（%s）", source, view["count"],
+                json.dumps(view["tiers"], ensure_ascii=False))
+    logger.info("%-52s %6s %6s %6s %6s", "仓库", "星标", "合并", "被拒", "待审")
+    for row in view["repos"]:
+        logger.info("%-52s %6d %6d %6d %6d", row["repo"], row["stars"],
+                    row["merged"], row["rejected"], row["pending"])
+    if not view["repos"]:
+        logger.info("（没有可列出的可写仓：清单为空，或被 --min-stars 过滤掉了）")
+    return view
 
 
 async def run_capabilities_command(args):
@@ -592,6 +633,8 @@ async def main_async():
         await run_optin_repos_command(args)
     elif args.command == "contribution-scope":
         await run_contribution_scope_command(args)
+    elif args.command == "contributable-repos":
+        await run_contributable_repos_command(args)
     elif args.command == "check-pr":
         await run_check_pr_command(args)
     elif args.command == "dead-links":

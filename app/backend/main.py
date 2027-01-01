@@ -1565,8 +1565,9 @@ def _contributable_table(
 
     审计 2027-01-01 的教训是选错仓比选错词更致命：在此之前，用户和 agent 只能
     写一次提交代码、撞上闸门，才知道「这个仓我们本来就不该碰」。这里把
-    :func:`contribution_scope.describe` 的结果随响应带回去——判定、理由码、登录名
-    是否解析到、opt-in 名单、config 白名单一次给全。
+    :func:`contributable_repos.describe` 的结果随响应带回去——判定（依据是
+    GitHub 真实的 push 权限）、理由码、登录名是否解析到、以及可写清单是从哪来的
+    （``api`` / ``env`` / ``disabled`` / ``error``）一次给全。
     没点名任何仓库时返回 None：不扫整个账号的仓库列表，也不编造结论。
     """
     cleaned = []
@@ -1578,31 +1579,35 @@ def _contributable_table(
             cleaned.append(text)
     if not cleaned:
         return None
-    from src.web3_typo_hunter.core import contribution_scope
+    from src.web3_typo_hunter.core import contributable_repos
 
     # 登录名优先用产品里绑定的 GitHub 账号名（判定不依赖 token，显式传入即可），
     # 拿不到就让判定自己解析 —— 解析不到就 fail closed，跟闸门同一口径。
     login = None
     if current_user:
         login = _user_github_login(current_user)
-    results = [contribution_scope.describe(repo, login=login) for repo in cleaned]
+    # 一次解析清单（有缓存时零成本），后面每个仓的 describe 都复用它：
+    # 分仓各自再打一次 /user/repos 会翻几十页。
+    writable = contributable_repos.list_writable_repos()
+    results = [contributable_repos.describe(repo, login=login, writable=writable)
+               for repo in cleaned]
+    source = results[0]["writable_source"] if results else ""
     return {
         "login": results[0]["login"] if results else login,
+        "writable_source": source,
+        "tiers": contributable_repos.tiers(),
         "repos": [
             # ``repo`` 用调用方写下的原样拼写：前端要能把它回显给用户对账，
             # 判定用的是归一后的小写（GitHub 不区分大小写），但键不该被改写。
             # 注意 decision 自己也带 ``repo``，必须放在它之后覆盖，否则又变回小写。
             {**described["decision"], "repo": repo_text, "switches": {
                 "login": described["login"],
-                "optin": described["optin"],
-                "config_allowlist": described["config_allowlist"],
-                "optin_path": described["optin_path"],
+                "writable_known": described["writable_known"],
+                "writable_count": described["writable_count"],
+                "writable_source": described["writable_source"],
             }}
             for repo_text, described in zip(cleaned, results)
         ],
-        "optin": results[0]["optin"] if results else [],
-        "config_allowlist": results[0]["config_allowlist"] if results else [],
-        "optin_path": results[0]["optin_path"] if results else "",
     }
 
 

@@ -386,23 +386,27 @@ def _repo_gate_reason(repo: str) -> Optional[tuple]:
 
 
 def _scope_gate_reason(repo: str, *, login: Optional[str] = None) -> Optional[tuple]:
-    """查 ``contribution_scope`` 的「允不允许碰这个仓库」，返回 ``(code, reason)``。
+    """查「允不允许碰这个仓库」，返回 ``(code, reason)``。
 
-    这是 2027-01-01 审计后的默认收紧：别人的仓库必须显式 opt-in，自己的仓库
-    直接放行。判定失败一律视为「不放行」（fail closed）——往陌生仓提交是不可逆
-    的外向操作，宁可少提一条，也不能在身份/名单读取异常时漏出去。
+    判据是 GitHub 的真实授权事实（**push 权限**，见 :mod:`contributable_repos`），
+    不是「owner 名等于登录名」—— 后者在真实账号上只覆盖 7% 的可写仓（251/3578），
+    是 2027-01-02 干跑 4 个候选全部 ``foreign_repo`` 的根因。
+
+    仍然保留 2027-01-01 审计的底线：没有 push 权限的陌生仓默认拒绝、必须显式
+    opt-in。判定拿不到依据时一律视为「不放行」（fail closed）——往陌生仓提交是
+    不可逆的外向操作，宁可少提一条，也不能在身份/名单读取异常时漏出去。
     """
     try:
-        from . import contribution_scope
+        from . import contributable_repos
 
-        decision = contribution_scope.check_contributable(repo, login=login)
-    except Exception as exc:  # pragma: no cover - 名单损坏时应拒绝而不是放行
+        decision = contributable_repos.check_writable(repo, login=login)
+    except Exception as exc:  # pragma: no cover - 判定异常时应拒绝而不是放行
         return FOREIGN_REPO, f"无法判定是否允许向该仓库提交：{exc}"
     if decision.allowed:
         return None
     # 用户级屏蔽有自己的一句话（「我自己屏蔽了这个仓」），不要压成 foreign_repo：
     # 两种拒绝的处置动作完全不同 —— 一个去改黑名单，一个去登记 opt-in。
-    if decision.code == contribution_scope.BLOCKED_BY_USER:
+    if decision.code == contributable_repos.BLOCKED_BY_USER:
         return BLOCKED_BY_USER, decision.reason
     return FOREIGN_REPO, decision.reason
 
