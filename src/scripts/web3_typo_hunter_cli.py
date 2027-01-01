@@ -182,6 +182,16 @@ def parse_args():
     gate_log_parser.add_argument("--path", default="", help="账本路径（缺省 data/gate_log.jsonl）")
     gate_log_parser.add_argument("--json", action="store_true", help="输出原始 JSON")
 
+    candidates_parser = subparsers.add_parser(
+        "candidates",
+        help="看候选排序：同一批候选接入仓级战绩前后的排名变化（只读，不提 PR）",
+    )
+    candidates_parser.add_argument(
+        "--candidate", action="append", default=[], metavar="REPO[:STARS[:TYPOS]]",
+        help="候选，形如 acme/widget:900:3（可重复）；缺省用内置的真实仓样本",
+    )
+    candidates_parser.add_argument("--json", action="store_true", help="输出原始 JSON")
+
     quality_parser = subparsers.add_parser("check-pr", help="干跑 PR 质量闸门，判断这次改动会不会被拒")
     quality_parser.add_argument("--kind", default="typo", help="typo/bug/security/issue/translation")
     quality_parser.add_argument("--repo", required=False, default="", help="owner/repo")
@@ -400,6 +410,42 @@ async def run_backfill_prs_command(args):
     return result
 
 
+#: 不带 --candidate 时的样本：本机真实账本里已被拒过/有战绩的仓 + 三个真实陌生仓。
+#: 960 星 / 3 处是这几个仓量级上可比的一档，专门用来展示「战绩只在同档内决定先后」。
+SAMPLE_CANDIDATES = (
+    {"repo": "easytarget/esp32-cam-webserver", "stars": 960, "estimated_typos": 3},
+    {"repo": "magic-wormhole/magic-wormhole", "stars": 1600, "estimated_typos": 3},
+    {"repo": "SecurityFTW/cs-suite", "stars": 960, "estimated_typos": 3},
+    {"repo": "thomwolf/Magic-Sand", "stars": 960, "estimated_typos": 3},
+    {"repo": "kmhmubin/Face-Recognition-Attendance-System", "stars": 960, "estimated_typos": 3},
+)
+
+
+async def run_candidates_command(args):
+    """候选排序视图：只读，把「接战绩前 vs 接战绩后」的排名并排摆出来。"""
+    from src.web3_typo_hunter.core.candidate_view import build_candidate_view, format_candidate_view
+
+    specs = getattr(args, "candidate", None) or []
+    candidates = []
+    for spec in specs:
+        parts = str(spec).split(":")
+        repo = parts[0].strip()
+        if "/" not in repo:
+            raise SystemExit(f"--candidate 需要 owner/repo 形式: {spec!r}")
+        stars = int(parts[1]) if len(parts) > 1 and parts[1] else 900
+        typos = int(parts[2]) if len(parts) > 2 and parts[2] else 3
+        candidates.append({"repo": repo, "stars": stars, "estimated_typos": typos})
+    if not candidates:
+        candidates = list(SAMPLE_CANDIDATES)
+    view = build_candidate_view(candidates)
+    if getattr(args, "json", False):
+        logger.info(json.dumps(view, ensure_ascii=False))
+    else:
+        for line in format_candidate_view(view).splitlines():
+            logger.info(line)
+    return view
+
+
 async def run_gate_log_command(args):
     """过闸候选率：分母是所有提交尝试，被挡的同样计入。"""
     from src.web3_typo_hunter.core.pr_quality import gate_log_summary
@@ -556,6 +602,8 @@ async def main_async():
         await run_backfill_prs_command(args)
     elif args.command == "gate-log":
         await run_gate_log_command(args)
+    elif args.command == "candidates":
+        await run_candidates_command(args)
     else:
         logger.error(f"未知命令: {args.command}")
 
