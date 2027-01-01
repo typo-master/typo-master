@@ -292,6 +292,121 @@ def test_rank_typo_candidates_does_not_mutate_input_and_carries_value_score():
     item = ranked[0]
     assert item["repo"] == "acme/widget"
     assert item["value_score"] == 88 and item["value_grade"] == "A"
-    assert item["rank_reasons"] == {
-        "stars": 854, "estimated_typos": 7, "clean_files": 5, "owner_open_pr": False,
-    }
+    assert item["rank_reasons"]["stars"] == 854
+    assert item["rank_reasons"]["estimated_typos"] == 7
+    assert item["rank_reasons"]["clean_files"] == 5
+    assert item["rank_reasons"]["owner_open_pr"] is False
+    # 未传战绩时排序理由里也必须写清“无战绩”，否则账本看不出分数为何变化
+    assert item["rank_reasons"]["merged"] == 0
+    assert item["rank_reasons"]["rejected"] == 0
+    assert item["rank_reasons"]["history_factor"] == pytest.approx(1.0)
+
+
+# ------------------------------------------------------------------------ #
+# T11：排序接入仓级历史战绩（被更多人合并过的仓优先，被拒过的仓降权）
+# ------------------------------------------------------------------------ #
+@pytest.mark.unit
+def test_rank_typo_candidates_is_unchanged_when_no_history_is_supplied():
+    """不传战绩时行为与今天完全一致：分数、顺序、理由都不变。"""
+    candidates = [_cand("small/repo", 120, 3), _cand("big/repo", 4000, 3)]
+    before = rank_typo_candidates(candidates)
+    after = rank_typo_candidates(candidates, outcomes={})
+    assert [c["repo"] for c in after] == [c["repo"] for c in before]
+    assert [c["rank_score"] for c in after] == [c["rank_score"] for c in before]
+    assert all(c["rank_reasons"]["history_factor"] == 1.0 for c in after)
+    assert all(c["rank_reasons"]["merged"] == 0 and c["rank_reasons"]["rejected"] == 0
+               for c in after)
+
+
+@pytest.mark.unit
+def test_rank_typo_candidates_promotes_repos_that_have_been_merged_before():
+    """同星标同处数时，被合并过的仓排到没战绩的仓前面，理由里写明战绩。"""
+    ranked = rank_typo_candidates(
+        [_cand("fresh/repo", 900, 3), _cand("proven/repo", 900, 3)],
+        outcomes={"proven/repo": {"merged": 2, "rejected": 0}},
+    )
+    assert [c["repo"] for c in ranked] == ["proven/repo", "fresh/repo"]
+    top = ranked[0]["rank_reasons"]
+    assert top["merged"] == 2 and top["rejected"] == 0
+    assert top["history_factor"] > 1.0
+    assert ranked[1]["rank_reasons"]["history_factor"] == pytest.approx(1.0)
+
+
+@pytest.mark.unit
+def test_rank_typo_candidates_demotes_repos_that_only_ever_got_rejected():
+    """只要被拒过、从没被合并过，就整仓排到“没被拒过”的仓之后，且分数被降权。"""
+    ranked = rank_typo_candidates(
+        [
+            _cand("burned/repo", 800, 3),
+            _cand("neutral/repo", 800, 3),
+            _cand("proven/repo", 800, 3),
+        ],
+        outcomes={
+            "burned/repo": {"merged": 0, "rejected": 3},
+            "proven/repo": {"merged": 1, "rejected": 0},
+        },
+    )
+    assert [c["repo"] for c in ranked] == ["proven/repo", "neutral/repo", "burned/repo"]
+    burned = ranked[2]
+    assert burned["rank_reasons"]["history_factor"] < 1.0
+    # 无被拒战绩的仓不被降权（哪怕没有任何合并）
+    assert ranked[1]["rank_reasons"]["history_factor"] == pytest.approx(1.0)
+    # 降权是按分数乘的，不是凭空改顺序：同仓无战绩时分数更高
+    same_repo_without_history = rank_typo_candidates([_cand("burned/repo", 800, 3)], outcomes={})[0]
+    assert burned["rank_score"] == pytest.approx(
+        same_repo_without_history["rank_score"] * burned["rank_reasons"]["history_factor"], rel=1e-3
+    )
+    # 但幅度刻意保守：5000 星被拒过的仓仍排在 200 星无战绩仓前面——
+    # 战绩只做“同档内”的先后，不该让排序变成“只有被合并过的仓”。
+    wide = rank_typo_candidates(
+        [_cand("neutral/repo", 200, 3), _cand("burned/repo", 5000, 9)],
+        outcomes={"burned/repo": {"merged": 0, "rejected": 3}},
+    )
+    assert [c["repo"] for c in wide] == ["burned/repo", "neutral/repo"]
+
+
+@pytest.mark.unit
+def test_rank_typo_candidates_keeps_ties_stable_and_inputs_untouched_with_history():
+    """同分同战绩时保持传入顺序；带战绩也不得修改入参。"""
+    original = [_cand("b/repo", 700, 4), _cand("a/repo", 700, 4)]
+    snapshot = [dict(item) for item in original]
+    ranked = rank_typo_candidates(original, outcomes={"a/repo": {"merged": 0, "rejected": 0}})
+    assert [c["repo"] for c in ranked] == ["b/repo", "a/repo"]
+    assert original == snapshot
+
+
+@pytest.mark.unit
+def test_rank_typo_candidates_survives_broken_history(monkeypatch):
+    """战绩账本读挂了不能影响排序：按无战绩处理，绝不抛。"""
+    def _boom():
+        raise OSError("ledger unreadable")
+
+    monkeypatch.setattr(pr_memory, "outcome_by_repo", _boom)
+    ranked = rank_typo_candidates([_cand("acme/widget", 900, 3)], auto_history=True)
+    assert ranked[0]["rank_reasons"]["history_factor"] == pytest.approx(1.0)
+
+
+@pytest.mark.unit
+def test_outcome_by_repo_counts_merged_and_rejected_per_repo(tmp_path, monkeypatch):
+    """战绩汇总：同仓多次合并/被拒各算各的，被拉黑按被拒计。"""
+    ledger = tmp_path / "pr_memory.jsonl"
+    ledger.write_text(
+        "\n".join(
+            [
+                '{"repo": "acme/a", "status": "merged"}',
+                '{"repo": "acme/a", "status": "merged"}',
+                '{"repo": "acme/a", "status": "created"}',
+                '{"repo": "acme/b", "status": "rejected"}',
+                '{"repo": "acme/b", "status": "blocked"}',
+                '{"repo": "acme/c", "status": "open"}',
+                "not json at all",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(pr_memory, "memory_path", lambda: ledger)
+    monkeypatch.setattr(pr_memory, "_legacy_ledger_path", lambda: tmp_path / "none.jsonl")
+    outcomes = pr_memory.outcome_by_repo()
+    assert outcomes["acme/a"] == {"merged": 2, "rejected": 0, "pending": 1}
+    assert outcomes["acme/b"] == {"merged": 0, "rejected": 2, "pending": 0}
+    assert outcomes["acme/c"] == {"merged": 0, "rejected": 0, "pending": 1}

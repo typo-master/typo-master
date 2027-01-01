@@ -942,6 +942,14 @@ class ContributionOrchestrator:
                 entry["paths"].add(path)
 
         # 2. 读每个命中文件、一次数清所有已知错词，筛掉凑不够阈值的仓。
+        #    仓级战绩只读一次账本，传给每个仓的排序（别在循环里一仓读一遍整本账）。
+        try:
+            from . import pr_memory as _pr_memory
+
+            repo_outcomes = _pr_memory.outcome_by_repo()
+        except Exception as exc:  # pragma: no cover - 账本损坏不影响排序
+            logger.debug("读取仓级战绩失败，按无战绩排序: %s", exc)
+            repo_outcomes = {}
         candidates: List[Dict[str, Any]] = []
         below_threshold: List[Dict[str, Any]] = []
         for entry in repos.values():
@@ -964,7 +972,7 @@ class ContributionOrchestrator:
             entry["files"] = files
             entry["estimated_typos"] = estimated
             # 估算已过阈值，先按已知项排序；查重干净的文件会让分数再升一点。
-            entry.update(rank_typo_candidates([entry])[0])
+            entry.update(rank_typo_candidates([entry], outcomes=repo_outcomes)[0])
             candidates.append(entry)
 
         if not candidates:
@@ -987,14 +995,19 @@ class ContributionOrchestrator:
                     ),
                     "typos_fixed": best["estimated_typos"],
                     "files_changed": len(best["files"]),
-                    "value_score": rank_typo_candidates([best])[0]["value_score"],
-                    "value_grade": rank_typo_candidates([best])[0]["value_grade"],
+                    "value_score": rank_typo_candidates([best], outcomes={})[0]["value_score"],
+                    "value_grade": rank_typo_candidates([best], outcomes={})[0]["value_grade"],
                 }
             return {"success": True, "pr_created": False, "reason": "no in-threshold typo"}
 
         # 3. 按价值从高到低；任一个提交成功即结束（一个仓库一个 PR）。
+        #    这里用 rank_score 而不是 value_score：value_score 只看这一批改动的
+        #    体量，不看仓级战绩（被合并过的仓更可能再被接受、被拒过的仓更可能再被关），
+        #    而 rank_score 已经把战绩算进去了。两键同用时先比排序分，再比体量分。
         duplicate_seen: Optional[Dict[str, Any]] = None
-        for candidate in sorted(candidates, key=lambda c: (-c["value_score"], c["repo"])):
+        for candidate in sorted(
+            candidates, key=lambda c: (-c["rank_score"], -c["value_score"], c["repo"])
+        ):
             owner, repo, full = candidate["owner"], candidate["repo_name"], candidate["repo"]
             stars = candidate["stars"]
             files = candidate["files"]
@@ -1075,7 +1088,7 @@ class ContributionOrchestrator:
             entry_view["files"] = clean_files
             entry_view["clean_files"] = len(clean_files)
             entry_view["owner_open_pr"] = False
-            ranked = rank_typo_candidates([entry_view])[0]
+            ranked = rank_typo_candidates([entry_view], outcomes=repo_outcomes)[0]
             # 4. 只读干净文件，收集真实修复清单（每个文件只用它的第一个错词起搜）。
             bundled: List[Dict[str, Any]] = []
             for path, wrongs in clean_files.items():

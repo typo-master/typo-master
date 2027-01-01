@@ -288,6 +288,44 @@ def _status_rank(status: str) -> int:
     return order.get(status, 0)
 
 
+def outcome_by_repo() -> Dict[str, Dict[str, int]]:
+    """一次性汇总所有仓库的战绩：``{repo: {merged, rejected, pending}}``。
+
+    排序层要给同一批候选排序时逐个 ``repo_memory()`` 会把整本账读 N 遍；
+    这里只读一遍账本，把 merged / rejected(含 blocked) / 尚未终结的条数分开计。
+    ``pending`` 是 ``created`` 且还没有对应终结记录的条数，用来区分“提过但没结果”
+    和“提过并被拒”——前者不该被当成负样本。
+    账本损坏的行直接跳过；读不出来就返回空（调用方按“无战绩”处理）。
+    """
+    try:
+        rows = _all_rows()
+    except Exception:  # pragma: no cover - 账本读挂时排序照常
+        return {}
+    terminal_urls: Dict[str, set] = {}
+    for row in rows:
+        status = str(row.get("status") or "").lower()
+        url = row.get("pr_url")
+        if status in {"merged", "rejected", "blocked", "open"} and url:
+            terminal_urls.setdefault(str(row.get("repo") or ""), set()).add(url)
+    result: Dict[str, Dict[str, int]] = {}
+    for row in rows:
+        repo = row.get("repo")
+        if not isinstance(repo, str) or "/" not in repo:
+            continue
+        bucket = result.setdefault(repo, {"merged": 0, "rejected": 0, "pending": 0})
+        status = str(row.get("status") or row.get("kind") or "created").lower()
+        if status in {"created", "open"}:
+            url = row.get("pr_url")
+            if not (url and url in terminal_urls.get(repo, set())):
+                bucket["pending"] += 1
+        elif status == "merged":
+            bucket["merged"] += 1
+        elif status in {"rejected", "blocked"}:
+            bucket["rejected"] += 1
+    return result
+
+
+
 def repo_memory(repo: str) -> Dict[str, Any]:
     """汇总一个仓库的记忆。
 
@@ -569,6 +607,7 @@ __all__ = [
     "repo_memory",
     "should_skip_repo",
     "rejected_repos",
+    "outcome_by_repo",
     "template_heavy_repos",
     "REJECTION_COOLDOWN_DAYS",
     "MAX_PENDING_PRS_PER_REPO",

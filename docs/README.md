@@ -7,6 +7,7 @@
 - [核心指标：有价值的 PR 2026-12-30](design/2026-12-30-pr-quality-metric.md) — 产品唯一核心指标：定义、当前基线（46/46 too_small、扩词后过闸仓 2→26）、度量口径、提升路线图与后续需求约定（历史 PR 口径以 2027-01-01 审计为准：46 条 / 5 合并 / 10.9%）
 - [指标可见化 2027-01-01](design/2027-01-01-value-metrics.md) — 从 `prs_created` 改为合并率/负反馈率/静默关闭率/体量/重复提交；合并率分母只算已终结、空样本返回 `—`；`metrics` CLI 与 autopilot `gates` 汇报
 - [PR 记忆回填 2027-01-01](design/2027-01-01-pr-memory-backfill.md) — 旧账本/日志里的历史 PR 补进记忆，修复「没进账本就永远查不到合并结果」的缺口；`backfill_from_history` 幂等、autopilot 每轮先回填、`backfill-prs` CLI
+- [候选排序接入仓级战绩 2027-01-02](design/2027-01-02-repo-history-in-ranking.md) — `history_factor`：被合并过的仓 +10%（封顶 1.30）、只被拒过的仓 ×0.60；编排层选仓改用 `rank_score`；干跑被拒仓 1→4 名
 
 （其余设计类文档仍留在根目录，如 `SANDBOX_RUNTIME_DESIGN.md`、`PRD.md`）
 

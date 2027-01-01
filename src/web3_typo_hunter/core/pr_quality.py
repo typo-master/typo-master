@@ -252,21 +252,76 @@ def value_score(
 # 排序时“查重干净度”按文件算：每个干净文件等于星标分档的一个台阶。
 CLEAN_FILE_BONUS = 8
 
+# 仓级战绩对排序的加权幅度。取值刻意保守：
+# 合并过一次 +10% 抬升、每多一次 +5%（封顶 +30%）——足以让「有人要过」的仓
+# 排到**同档**无战绩的仓前面，但压不过星标差两个数量级的优势，避免历史战绩把
+# 排序变成大仓的自我强化。
+_HISTORY_MERGE_BONUS = 0.10
+_HISTORY_MERGE_BONUS_MAX = 0.30
+_HISTORY_REJECT_PENALTY = 0.60
 
-def rank_typo_candidates(candidates: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """给 typo 候选仓排序：星标 × 可达处数 × 查重干净度，可解释、可单测。
+
+def history_factor(merged: int = 0, rejected: int = 0) -> float:
+    """把仓级战绩折算成排序权重。无战绩 = 1.0（完全不影响排序）。
+
+    - 只有「从没被合并过、却被拒过」的仓才乘 ``0.60`` 降权，整仓垫到同档最后；
+    - 合并过且有被拒（文案/位置不对而非仓不对）按 ``1 + merge_bonus - 0.05`` 温和降；
+    - 合并过且没被拒按 ``1 + merge_bonus`` 抬升，每多一次 +5%，封顶 1.30。
+    """
+    m = max(0, int(merged or 0))
+    r = max(0, int(rejected or 0))
+    if r and not m:
+        return _HISTORY_REJECT_PENALTY
+    if m and not r:
+        return 1.0 + min(_HISTORY_MERGE_BONUS_MAX,
+                         _HISTORY_MERGE_BONUS + 0.05 * (m - 1))
+    if m and r:
+        return 1.0 + min(_HISTORY_MERGE_BONUS_MAX,
+                         _HISTORY_MERGE_BONUS + 0.05 * (m - 1)) - 0.05
+    return 1.0
+
+
+def _load_outcomes() -> Dict[str, Dict[str, int]]:
+    """读仓级战绩；任何失败都按“没有战绩”处理（排序不能被账本拖挂）。"""
+    try:
+        from . import pr_memory
+
+        return dict(pr_memory.outcome_by_repo() or {})
+    except Exception as exc:  # pragma: no cover - 记忆损坏不应阻断排序
+        logger.warning("读取仓级战绩失败，按无战绩排序: %s", exc)
+        return {}
+
+
+def rank_typo_candidates(
+    candidates: List[Dict[str, Any]],
+    *,
+    outcomes: Optional[Dict[str, Dict[str, int]]] = None,
+    auto_history: bool = True,
+) -> List[Dict[str, Any]]:
+    """给 typo 候选仓排序：星标 × 可达处数 × 查重干净度 × 仓级战绩，可解释、可单测。
 
     ``candidates`` 每项至少要有 ``repo`` / ``stars`` / ``estimated_typos``，
     可选 ``clean_files`` 与 ``owner_open_pr``（本账号已有开放 PR → 直接垫底）。
 
-    score = 100*log10(1+stars) + 8*min(estimated_typos, 10) + 8*min(clean_files, 3)
+    score = (100*log10(1+stars) + 8*min(estimated_typos, 10) + 8*min(clean_files, 3))
+            * history_factor
             - 100 若本账号已有开放 PR
+
+    ``outcomes`` 是 ``{repo: {merged, rejected, pending}}``（见
+    ``pr_memory.outcome_by_repo``）。不传且 ``auto_history`` 为真时自动从账本读；
+    显式传空字典 = “没有任何战绩”，排序与不传之前完全一致（便于干跑对比）。
+    被合并过的仓抬升、只被拒过的仓降权，两者幅度都小于一个星标量级，不会让
+    战绩压过“这个仓值不值得提”。
     排序先按“本账号是否已有开放 PR”（有的整仓垫底，避免重复提），再按 ``rank_score``
     降序；同分保持传入顺序（稳定排序），便于上层按仓库名做确定性 tie-break。
     返回值**不修改入参**，每项新增 ``rank_score`` / ``value_score`` / ``value_grade``
-    与 ``rank_reasons``（排序理由，写进账本供人工复核）。
+    与 ``rank_reasons``（排序理由，写进账本供人工复核，含 ``history_factor``）。
     """
     import math
+
+    if outcomes is None and auto_history:
+        outcomes = _load_outcomes()
+    history = outcomes or {}
 
     ranked: List[Dict[str, Any]] = []
     for raw in candidates:
@@ -275,8 +330,14 @@ def rank_typo_candidates(candidates: List[Dict[str, Any]]) -> List[Dict[str, Any
         stars_i = int(stars) if isinstance(stars, int) else 0
         typos = max(0, int(item.get("estimated_typos") or 0))
         clean = max(0, int(item.get("clean_files") or 0))
+        repo = str(item.get("repo") or "")
+        record = history.get(repo) or {}
+        merged = max(0, int(record.get("merged") or 0))
+        rejected = max(0, int(record.get("rejected") or 0))
+        factor = history_factor(merged, rejected)
         base = 100 * math.log10(1 + max(0, stars_i))
-        score = base + 8 * min(typos, 10) + CLEAN_FILE_BONUS * min(clean, 3)
+        value_part = base + 8 * min(typos, 10) + CLEAN_FILE_BONUS * min(clean, 3)
+        score = value_part * factor
         if item.get("owner_open_pr"):
             score -= 100
         item["rank_score"] = round(score, 1)
@@ -291,6 +352,8 @@ def rank_typo_candidates(candidates: List[Dict[str, Any]]) -> List[Dict[str, Any
         item["rank_reasons"] = {
             "stars": stars_i, "estimated_typos": typos,
             "clean_files": clean, "owner_open_pr": bool(item.get("owner_open_pr")),
+            "merged": merged, "rejected": rejected,
+            "history_factor": round(factor, 4),
         }
         ranked.append(item)
     ranked.sort(key=lambda c: (c["rank_reasons"]["owner_open_pr"], -c["rank_score"]))
@@ -504,6 +567,7 @@ __all__ = [
     "value_score",
     "meets_bundle_threshold",
     "rank_typo_candidates",
+    "history_factor",
     "CLEAN_FILE_BONUS",
     "TOO_SMALL",
     "SUSPICIOUS_TARGET",

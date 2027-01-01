@@ -803,9 +803,11 @@ def test_cli_metrics_prints_report(monkeypatch):
 
 @pytest.mark.unit
 def test_create_pr_on_submits_one_file_and_stops_at_max_prs():
+    # 排序已按 rank_score（含星标与仓级战绩）来；这里给 acme/a 更高的星标，
+    # 让本用例继续覆盖「一个仓一个 PR、达上限即停」，而不是碰巧依赖旧的排序键。
     github = _SearchGitHub([
-        {"path": "A.md", "repository": {"full_name": "acme/a", "fork": False, "stargazers_count": 80}},
-        {"path": "B.md", "repository": {"full_name": "acme/b", "fork": False, "stargazers_count": 90}},
+        {"path": "A.md", "repository": {"full_name": "acme/a", "fork": False, "stargazers_count": 90}},
+        {"path": "B.md", "repository": {"full_name": "acme/b", "fork": False, "stargazers_count": 80}},
     ])
     calls, create_fork, create_branch, put_file, create_pull_request = _writes()
     github.create_fork = create_fork
@@ -1320,9 +1322,11 @@ def test_blocked_or_closed_repo_is_skipped_next_run(tmp_path, monkeypatch):
 
     ledger = tmp_path / "autopilot_pr_history.jsonl"
     monkeypatch.setattr(history, "LEDGER_PATH", ledger)
+    # acme/blocked 星标给高一点：本用例要覆盖的是「先被拒、记下来、下一轮不再 fork」，
+    # 需要它先被尝试；排序本身（含星标与仓级战绩）另有专门用例。
     github = _SearchGitHub([
-        {"path": "NEWS.md", "repository": {"full_name": "acme/blocked", "fork": False, "stargazers_count": 80}},
-        {"path": "README.md", "repository": {"full_name": "acme/fresh", "fork": False, "stargazers_count": 90}},
+        {"path": "NEWS.md", "repository": {"full_name": "acme/blocked", "fork": False, "stargazers_count": 90}},
+        {"path": "README.md", "repository": {"full_name": "acme/fresh", "fork": False, "stargazers_count": 80}},
     ])
     calls = _bind_writes(github)
     forked = []
@@ -2048,3 +2052,72 @@ def test_two_typos_at_high_star_repo_goes_through_submit_not_swallowed(monkeypat
     assert result["value_grade"] in {"A", "B", "C"}
     assert result["value_score"] >= 36
     assert len(result["paths"]) == 1
+
+
+@pytest.mark.unit
+def test_known_typo_prefers_repo_that_was_merged_before(monkeypatch):
+    """真实场景：两个仓星标/处数完全一样，只有一个被合并过 —— 先提那个。
+
+    这是「把有战绩的仓排在有希望的仓前面」在编排层的落地，光有排序单测不够：
+    编排层若在循环里自己算分，这个偏好就丢了。
+    """
+    import src.web3_typo_hunter.core.pr_memory as pr_memory
+
+    monkeypatch.setattr(
+        pr_memory, "outcome_by_repo",
+        lambda: {"acme/proven": {"merged": 2, "rejected": 0, "pending": 0}},
+    )
+    items = [
+        {"path": "A.md", "repository": {"full_name": "acme/proven", "fork": False, "stargazers_count": 50}},
+        {"path": "B.md", "repository": {"full_name": "acme/fresh", "fork": False, "stargazers_count": 50}},
+    ]
+    github = _SearchGitHub(items)
+    github.create_fork = lambda owner, repo: __import__(
+        "src.web3_typo_hunter.core.github_client", fromlist=["ForkResult"]
+    ).ForkResult(success=True, fork_owner="bot", fork_full_name=f"bot/{repo}")
+    github.create_branch = lambda owner, repo, branch, from_sha: True
+    github.put_file = lambda owner, repo, path, content, message, sha, branch: {"success": True}
+    github.create_pull_request = lambda **kwargs: {
+        "success": True, "html_url": "https://github.com/x/y/pull/9", "number": 9,
+    }
+
+    result = ContributionOrchestrator(github_client=github).contribute_known_typos(
+        create_pr=True, limit=1, min_stars=0
+    )
+
+    assert result["pr_created"] is True
+    assert result["repo"] == "acme/proven"
+
+
+@pytest.mark.unit
+def test_known_typo_skips_repo_that_only_got_rejected(monkeypatch):
+    """只在账本里被拒过、从没被合并过的仓，即便改动更漂亮也要排到后面。
+
+    与 ``test_known_typo_prefers_repo_that_was_merged_before`` 成对：一个抬升、
+    一个降权，证明编排层真的在用仓级战绩，而不是碰巧按文件名排序。
+    """
+    import src.web3_typo_hunter.core.pr_memory as pr_memory
+
+    monkeypatch.setattr(
+        pr_memory, "outcome_by_repo",
+        lambda: {"acme/burned": {"merged": 0, "rejected": 2, "pending": 0}},
+    )
+    items = [
+        {"path": "A.md", "repository": {"full_name": "acme/burned", "fork": False, "stargazers_count": 50}},
+        {"path": "B.md", "repository": {"full_name": "acme/clean", "fork": False, "stargazers_count": 50}},
+    ]
+    github = _SearchGitHub(items)
+    github.create_fork = lambda owner, repo: __import__(
+        "src.web3_typo_hunter.core.github_client", fromlist=["ForkResult"]
+    ).ForkResult(success=True, fork_owner="bot", fork_full_name=f"bot/{repo}")
+    github.create_branch = lambda owner, repo, branch, from_sha: True
+    github.put_file = lambda owner, repo, path, content, message, sha, branch: {"success": True}
+    github.create_pull_request = lambda **kwargs: {
+        "success": True, "html_url": "https://github.com/x/y/pull/9", "number": 9,
+    }
+
+    result = ContributionOrchestrator(github_client=github).contribute_known_typos(
+        create_pr=True, limit=1, min_stars=0
+    )
+
+    assert result["repo"] == "acme/clean"
