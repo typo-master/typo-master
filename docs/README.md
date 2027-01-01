@@ -13,6 +13,7 @@
 ## ops
 
 - [沙箱工作区端到端实测 2026-12-30](ops/e2e-sandbox-workspace-2026-12-30.md) — 生产账号真实跑通上传→运行→产出→删除；含 worker transport 读超时、生产日志丢堆栈两个缺陷的修复与复现步骤
+- [线上部署 landui-001](ops/DEPLOY_LANDUI_001.md) — typomaster(.api).myaigchub.cn 的 CDN→sslh→nginx→静态/反代拓扑与操作步骤
 
 ## audits
 
@@ -25,11 +26,11 @@
 
 - [提交范围：默认只碰自己的仓库 2027-01-01](guides/2027-01-01-contribution-scope.md) — 陌生仓默认拒绝、判定码与优先级、opt-in 与 `pr.allowed_external_repos` 放行方式、CLI 用法与 fail-closed 边界
 
-（其余使用/部署指南暂时在根目录，如 `DEPLOY_LANDUI_001.md`、`AGENT_USAGE_GUIDE.md`）
+（其余使用指南暂时在根目录，如 `AGENT_USAGE_GUIDE.md`）
 
 ## notes
 
-（暂无）
+- [本人仓端到端实测 2027-01-01](notes/2027-01-01-e2e-dryrun-own-repos.md) — 错词链路在本仓 51 个 Markdown 上得 20 处 / 3 文件、三个真实仓 3/3/7 处复算一致、闸门均 `foreign_repo`；死链链路本仓 0 断链（修掉 1 条真断链）、`todo-for-ai` 6 条真断链逐条核实
 
 ## archive
 

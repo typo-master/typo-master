@@ -93,4 +93,4 @@ fine-grained PAT 四选一，`credential_type` 落库）。PR 一律以**用户�
 | 反骚扰与记忆 | [`MEMORY_SYSTEM.md`](MEMORY_SYSTEM.md)、`core/pr_memory.py` |
 | 沙箱与工作区 | [`SANDBOX_RUNTIME_DESIGN.md`](SANDBOX_RUNTIME_DESIGN.md)、`app/backend/workspace_routes.py` |
 | 登录 / 授权 | [`API_REFERENCE.md`](API_REFERENCE.md)、`app/backend/auth.py`、`credentials.py` |
-| 生产部署 | [`DEPLOY_LANDUI_001.md`](DEPLOY_LANDUI_001.md) |
+| 生产部署 | [`ops/DEPLOY_LANDUI_001.md`](ops/DEPLOY_LANDUI_001.md) |

@@ -186,6 +186,15 @@ def parse_args():
     quality_parser.add_argument("--body", default="", help="拟用 PR 正文")
 
 
+    deadlinks_parser = subparsers.add_parser(
+        "dead-links", help="扫描仓库 Markdown 里的死链（相对路径断链 + 锚点断链）"
+    )
+    deadlinks_parser.add_argument("--repo", required=True, help="仓库完整名称 (owner/repo)")
+    deadlinks_parser.add_argument("--token", default="", help="GitHub API令牌（缺省读 GITHUB_TOKEN 或 gh auth token）")
+    deadlinks_parser.add_argument("--branch", default="", help="分支（缺省用仓库默认分支）")
+    deadlinks_parser.add_argument("--limit", type=int, default=40, help="最多扫描多少个 Markdown 文件")
+    deadlinks_parser.add_argument("--json", action="store_true", help="输出原始 JSON")
+
     # 'find-contributions' 子命令 - 批量查找贡献机会
     find_contributions_parser = subparsers.add_parser("find-contributions", help="批量查找多个仓库的贡献机会")
     find_contributions_parser.add_argument("--token", type=str, required=True, help="GitHub API令牌")
@@ -333,6 +342,36 @@ async def run_check_pr_command(args):
     return payload
 
 
+async def run_dead_links_command(args):
+    """干跑死链检查：给出可复核的命中文档/行号/目标清单。"""
+    from src.web3_typo_hunter.core import dead_links
+    from src.web3_typo_hunter.core.github_client import GitHubClient, resolve_github_token
+
+    if "/" not in args.repo:
+        raise SystemExit("--repo 需要 owner/repo 形式")
+    owner, repo = args.repo.split("/", 1)
+    client = GitHubClient(resolve_github_token(args.token or None))
+    result = dead_links.scan_github_repo(
+        owner, repo, client=client, branch=(args.branch or None), limit=args.limit
+    )
+    if getattr(args, "json", False):
+        logger.info(json.dumps(result, ensure_ascii=False))
+    else:
+        logger.info(
+            "死链检查 %s@%s：判定 %d 个 Markdown，%d 条死链，%d 个文件读不到",
+            result.get("repo"), result.get("branch"), result.get("checked", 0),
+            len(result.get("dead") or []), len(result.get("unreadable") or []),
+        )
+        if result.get("error"):
+            logger.info("本轮未完成判定：%s", result["error"])
+        for item in result.get("dead") or []:
+            logger.info(
+                "  %s:%s -> %s (%s)",
+                item["source"], item["line"], item["target"], item["reason"],
+            )
+    return result
+
+
 async def run_metrics_command(args):
     """打印 PR 价值指标：合并率、维护者负反馈率、平均体量、重复提交。"""
     from src.web3_typo_hunter.core import value_metrics
@@ -478,6 +517,8 @@ async def main_async():
         await run_contribution_scope_command(args)
     elif args.command == "check-pr":
         await run_check_pr_command(args)
+    elif args.command == "dead-links":
+        await run_dead_links_command(args)
     elif args.command == "metrics":
         await run_metrics_command(args)
     elif args.command == "backfill-prs":
