@@ -11,22 +11,30 @@ from ..utils.logger import logger
 from ..utils.github_api import GitHubAPI
 from ..discovery.repo_manager import RepoManager
 from ..scanner.typo_fixer import TypoFixer
-from ..config.settings import PR_TEMPLATE
 
 
 class PRCreator:
     """PR创建类"""
-    
-    def __init__(self, token: Optional[str] = None):
+
+    def __init__(
+        self,
+        token: Optional[str] = None,
+        llm_client: Optional[Any] = None,
+        github_client: Optional[Any] = None,
+    ):
         """
         初始化PR创建器
-        
+
         Args:
             token: GitHub API令牌
+            llm_client: 可选的 LLM 客户端；不传时按环境变量/config.yml 自动加载
+            github_client: 可选的 GitHub 读客户端（读 README/PR 模板判断语言）
         """
         self.github_api = GitHubAPI(token)
         self.repo_manager = RepoManager()
         self.token = token
+        self.llm_client = llm_client
+        self.github_client = github_client
     
     def prepare_and_create_pr(self, repo_info: Dict[str, Any], 
                              pr_title: Optional[str] = None,
@@ -99,18 +107,11 @@ class PRCreator:
         owner, repo = repo_info["full_name"].split("/")
         branch_name = repo_info["branch_name"]
         
-        # 生成PR标题
-        if not pr_title:
-            fix_summary = TypoFixer().get_fixed_content_summary(repo_info)
-            pr_title = f"Fix {fix_summary['total_fixes']} typos in {fix_summary['total_files']} files"
-        
-        # 生成PR正文
-        if not pr_body:
-            fix_report = TypoFixer().generate_fix_report(repo_info)
-            fixed_files = "\n".join([f"- {f}" for f in repo_info["fixed_files"]])
-            pr_body = PR_TEMPLATE.format(fixed_files=fixed_files)
-            pr_body += "\n\n" + fix_report
-        
+        # 生成 PR 标题与正文：走统一的 PRContentWriter（按仓库语言、由 LLM 现场
+        # 编写），拿不到模型时由 writer 用改动现场的证据兜底，不再套固定模板。
+        if not pr_title or not pr_body:
+            pr_title, pr_body = self._generate_pr_text(owner, repo, repo_info, pr_title, pr_body)
+
         logger.info(f"创建PR: {owner}/{repo} - {pr_title}")
         
         try:
@@ -145,16 +146,66 @@ class PRCreator:
     def _generate_commit_message(self, repo_info: Dict[str, Any]) -> str:
         """
         生成提交信息
-        
+
         Args:
             repo_info: 仓库信息
-            
+
         Returns:
             提交信息
         """
         fix_summary = TypoFixer().get_fixed_content_summary(repo_info)
-        
+
         if fix_summary["total_files"] == 1:
             return f"Fix {fix_summary['total_fixes']} typo(s) in {repo_info['fixed_files'][0]}"
         else:
-            return f"Fix {fix_summary['total_fixes']} typo(s) in {fix_summary['total_files']} files" 
+            return f"Fix {fix_summary['total_fixes']} typo(s) in {fix_summary['total_files']} files"
+
+    def _generate_pr_text(
+        self,
+        owner: str,
+        repo: str,
+        repo_info: Dict[str, Any],
+        pr_title: Optional[str],
+        pr_body: Optional[str],
+    ) -> tuple:
+        """按仓库自身语言和语气生成 PR 标题/正文；拿不到模型时由 writer 现场兜底。"""
+        from ..core.pr_writer import PRContentWriter
+
+        files = list(repo_info.get("fixed_files") or [])
+        fixes = repo_info.get("fixes") or {}
+        lines = []
+        for path, file_fixes in list(fixes.items())[:10]:
+            for fix in list(file_fixes)[:5]:
+                lines.append(
+                    f"- `{fix.get('typo')}` -> `{fix.get('correction')}` in `{path}` "
+                    f"({fix.get('count', 1)} occurrence(s))"
+                )
+        details = "\n".join(lines)
+        # LLM 由调用方注入（控制器在构造时按环境变量/config.yml 加载）；这里绝不
+        # 自己临时去连模型——测试与离线环境必须能拿到现场兜底文案。
+        writer_llm = self.llm_client
+        # GitHubClient 只用来读 README/CONTRIBUTING/PR 模板判断语言；失败时 writer
+        # 会退回英文默认，不影响提交，所以这里不让构造失败阻断 PR。
+        github = self.github_client
+        if github is None:
+            try:
+                from ..core.github_client import GitHubClient
+
+                github = GitHubClient(token=self.token)
+            except Exception:  # noqa: BLE001
+                github = None
+        writer = PRContentWriter(github, writer_llm)
+        content = writer.generate(
+            owner=owner,
+            repo=repo,
+            path=files[0] if files else "",
+            kind="typo_batch",
+            files=files,
+            details=details,
+        )
+        title = pr_title or content.title
+        body = pr_body or content.body
+        logger.info(
+            "PR 文案来源=%s 语言=%s", content.generated_by, content.language
+        )
+        return title, body 

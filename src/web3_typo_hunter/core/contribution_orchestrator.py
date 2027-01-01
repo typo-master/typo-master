@@ -295,6 +295,7 @@ class ContributionOrchestrator:
             "pr_language": content.language,
             "pr_content_source": content.generated_by,
             "pr_title": content.title,
+            "pr_body": content.body,
         })
 
     # ------------------------------------------------------------------ #
@@ -346,6 +347,7 @@ class ContributionOrchestrator:
             "pr_language": content.language,
             "pr_content_source": content.generated_by,
             "pr_title": content.title,
+            "pr_body": content.body,
         })
 
     async def _translate(self, translator, readme, target_lang):
@@ -428,6 +430,7 @@ class ContributionOrchestrator:
             "pr_language": content.language,
             "pr_content_source": content.generated_by,
             "pr_title": content.title,
+            "pr_body": content.body,
         })
 
     # ------------------------------------------------------------------ #
@@ -1380,6 +1383,7 @@ class ContributionOrchestrator:
                 content_source=submitted.get("pr_content_source"),
                 files_changed=1 if submitted.get("path") else 0,
                 title=submitted.get("pr_title"),
+                body=submitted.get("pr_body"),
             )
         except Exception as exc:  # noqa: BLE001 - 记账失败不应阻断提 PR
             logger.warning(f"记录 PR 记忆失败 {repo}: {exc}")

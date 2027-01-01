@@ -816,14 +816,19 @@ class PullRequestSkill(BaseSkill):
             logger.info("Preparing PR")
             steps.append("prepare_pr")
 
-            if generate_description and typos:
-                # Generate title
-                if not title:
-                    title = self._generate_pr_title(typos)
-
-                # Generate body
-                if not body:
-                    body = self._generate_pr_body(typos)
+            if generate_description and typos and (not title or not body):
+                # 语气和语言都从仓库自身风格推断，由 LLM 实时生成；
+                # 旧模板只在生成器完全不可用时兜底。
+                try:
+                    generated_title, generated_body = await self._generate_pr_text(
+                        context, owner, repo, typos
+                    )
+                    title = title or generated_title
+                    body = body or generated_body
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"LLM PR 文案生成失败，使用兜底模板: {exc}")
+                    title = title or self._generate_pr_title(typos)
+                    body = body or self._generate_pr_body(typos)
 
             # Step 2: Create PR
             logger.info(f"Creating PR: {title}")
@@ -875,6 +880,39 @@ class PullRequestSkill(BaseSkill):
                 error=str(e),
                 steps_executed=steps
             )
+
+    async def _generate_pr_text(
+        self, context: SkillContext, owner: str, repo: str, typos: List[Dict]
+    ) -> tuple:
+        """按仓库语言和仓库自身语气生成 PR 标题/正文。"""
+        from ..web3_typo_hunter.core.github_client import GitHubClient, resolve_github_token
+        from ..web3_typo_hunter.core.pr_writer import PRContentWriter
+
+        agent = getattr(context, "agent", None)
+        llm = getattr(agent, "llm_client", None)
+        token = getattr(agent, "github_token", None) or resolve_github_token()
+        files = [t.get("file_path") for t in typos if t.get("file_path")]
+        pairs = [
+            t for t in typos if t.get("typo") and t.get("correction")
+        ]
+        details = "\n".join(
+            f"- `{t.get('typo')}` -> `{t.get('correction')}` in `{t.get('file_path') or 'file'}`"
+            for t in pairs[:20]
+        )
+        single = len(pairs) == 1
+        writer = PRContentWriter(GitHubClient(token=token), llm)
+        content = await asyncio.to_thread(
+            writer.generate,
+            owner=owner,
+            repo=repo,
+            path=files[0] if files else "",
+            kind="typo" if single else "typo_batch",
+            wrong=pairs[0]["typo"] if single else None,
+            right=pairs[0]["correction"] if single else None,
+            files=files,
+            details=details,
+        )
+        return content.title, content.body
 
     def _generate_pr_title(self, typos: List[Dict]) -> str:
         """Generate PR title from typos"""
@@ -1290,9 +1328,154 @@ class IssueTrackSkill(BaseSkill):
     Lists, creates, and monitors issues.
     """
 
-    def __init__(self, metadata):
+    def __init__(self, metadata, writer=None, llm_client=None, github=None):
         super().__init__(metadata)
         self._tracked_issues: Dict[str, Dict] = {}
+        # 可注入，便于单测；默认按 context/agent 现场解析（见 _writer_for）
+        self._writer = writer
+        self._llm_client = llm_client
+        self._github = github
+
+    def _github_for(self, context: SkillContext):
+        """返回 GitHub 客户端；tool 路径不可用时用它直连创建。"""
+        if self._github is None:
+            from ..web3_typo_hunter.core.github_client import (
+                GitHubClient,
+                resolve_github_token,
+            )
+
+            agent = getattr(context, "agent", None)
+            token = getattr(agent, "github_token", None) or resolve_github_token()
+            self._github = GitHubClient(token=token)
+        return self._github
+
+    def _writer_for(self, context: SkillContext):
+        """返回 IssueContentWriter；默认按 agent 的 LLM 与 GitHub token 构造。"""
+        if self._writer is not None:
+            return self._writer
+
+        from ..web3_typo_hunter.core.pr_writer import IssueContentWriter
+
+        agent = getattr(context, "agent", None)
+        llm = self._llm_client or getattr(agent, "llm_client", None)
+        self._writer = IssueContentWriter(self._github_for(context), llm)
+        return self._writer
+
+    async def _create_issue(
+        self,
+        context: SkillContext,
+        *,
+        owner: str,
+        repo: str,
+        params: Dict[str, Any],
+        labels: Optional[List[str]],
+        steps: List[str],
+    ) -> SkillResult:
+        """按现场证据写成 issue 文案，再走 create_issue 工具真正提交。"""
+        problem = (params.get("problem") or params.get("title_hint") or params.get("title") or "").strip()
+        evidence = params.get("evidence")
+        files = params.get("files")
+        title_hint = params.get("title_hint") or params.get("title")
+        if not problem:
+            return SkillResult(
+                success=False,
+                error="problem is required to describe the issue: pass problem (what is wrong) so the copy can be written for this repository",
+                steps_executed=steps,
+            )
+
+        writer = self._writer_for(context)
+        content = await asyncio.to_thread(
+            writer.generate,
+            owner=owner,
+            repo=repo,
+            problem=problem,
+            evidence=evidence,
+            files=files,
+            title_hint=title_hint,
+            labels=labels,
+        )
+        steps.append("generate_issue_copy")
+        logger.info(
+            "生成 issue 文案 %s/%s via=%s language=%s",
+            owner, repo, content.generated_by, content.language,
+        )
+
+        steps.append("create_issue")
+        tool_error: Optional[str] = None
+        try:
+            result = await context.call_tool(
+                "create_issue",
+                owner=owner,
+                repo=repo,
+                title=content.title,
+                body=content.body,
+                labels=labels,
+            )
+        except ValueError as exc:
+            # skill 上下文默认没有注册任何工具（ToolRegistry 为空），此时退回
+            # 直接调用 GitHub 客户端，保证「从 skill 建 issue」这条路径真的能走通。
+            tool_error = str(exc)
+            result = None
+        except Exception as exc:  # noqa: BLE001 - GitHub 侧失败要原样可读
+            return SkillResult(
+                success=False,
+                error=f"Failed to create issue: {exc}",
+                data={"title": content.title, "body": content.body},
+                steps_executed=steps,
+            )
+
+        if result is None:
+            try:
+                created = await asyncio.to_thread(
+                    self._github_for(context).create_issue,
+                    owner,
+                    repo,
+                    content.title,
+                    content.body,
+                    labels,
+                )
+            except Exception as exc:  # noqa: BLE001
+                return SkillResult(
+                    success=False,
+                    error=f"Failed to create issue: {exc}",
+                    data={"title": content.title, "body": content.body},
+                    steps_executed=steps,
+                )
+            result = ToolResult(success=bool(created.get("success")), data=created,
+                                error=None if created.get("success") else created.get("message"))
+
+        payload = result.data if isinstance(result, ToolResult) else result
+        if isinstance(result, ToolResult) and not result.success:
+            reason = result.error or (payload.get("message") if isinstance(payload, dict) else None)
+            if tool_error:
+                reason = f"{reason} (create_issue tool unavailable in this context: {tool_error})"
+            return SkillResult(
+                success=False,
+                error=f"Failed to create issue: {reason or 'unknown error'}",
+                data={"title": content.title, "body": content.body},
+                steps_executed=steps,
+            )
+        if isinstance(payload, dict) and payload.get("success") is False:
+            return SkillResult(
+                success=False,
+                error=f"Failed to create issue: {payload.get('message') or 'unknown error'}",
+                data={"title": content.title, "body": content.body},
+                steps_executed=steps,
+            )
+
+        issue_data = payload if isinstance(payload, dict) else {}
+        return SkillResult(
+            success=True,
+            data={
+                "issue": issue_data,
+                "issue_url": issue_data.get("html_url"),
+                "issue_number": issue_data.get("number"),
+                "title": content.title,
+                "language": content.language,
+                "generated_by": content.generated_by,
+            },
+            steps_executed=steps,
+        )
 
     async def execute(
         self,
@@ -1303,6 +1486,7 @@ class IssueTrackSkill(BaseSkill):
         issue_number: Optional[int] = None,
         state: str = "open",
         labels: Optional[List[str]] = None,
+        params: Optional[Dict[str, Any]] = None,
     ) -> SkillResult:
         """
         Track issues
@@ -1315,6 +1499,7 @@ class IssueTrackSkill(BaseSkill):
             issue_number: Issue number (for get action)
             state: Issue state filter
             labels: Label filters
+            params: Extra payload for create (problem/evidence/files/title_hint)
 
         Returns:
             Issue tracking result
@@ -1375,6 +1560,24 @@ class IssueTrackSkill(BaseSkill):
                     success=True,
                     data={"issue": issue_data},
                     steps_executed=steps
+                )
+
+            elif action == "create":
+                logger.info(f"Creating issue in {owner}/{repo}")
+                payload = dict(params or {})
+                if not owner or not repo:
+                    return SkillResult(
+                        success=False,
+                        error="owner and repo are required to create an issue",
+                        steps_executed=steps,
+                    )
+                return await self._create_issue(
+                    context,
+                    owner=owner,
+                    repo=repo,
+                    params=payload,
+                    labels=labels or payload.get("labels"),
+                    steps=steps,
                 )
 
             else:

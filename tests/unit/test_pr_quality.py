@@ -41,6 +41,17 @@ def _isolated_memory(tmp_path, monkeypatch):
     monkeypatch.setattr(pr_history, "DOC_PATH", tmp_path / "saved-pr-history.md")
 
 
+@pytest.fixture(autouse=True)
+def _offline_writable_check(monkeypatch):
+    """不连 GitHub 判 push 权限：整条判定退回 opt-in 判据，与 2027-01-01 的旧版一致。
+
+    不关掉的话 ``repo_gate`` 用例会真的打 ``/user/repos`` 翻几十页（实测单条 80 秒）。
+    """
+    from src.web3_typo_hunter.core import contributable_repos
+
+    monkeypatch.setenv(contributable_repos.ENV_DISABLE, "1")
+
+
 def _verdict(**kwargs):
     defaults = dict(kind="typo", repo="acme/widget", path="README.md",
                     typos_fixed=5, files_changed=1, changed_lines=5, stars=500,

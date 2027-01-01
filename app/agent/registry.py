@@ -95,8 +95,18 @@ BUILTIN_SKILLS: List[Dict[str, Any]] = [
     },
     {
         "name": "open_create_issue",
-        "description": "Community create-issue workflow",
+        "description": "File an issue in a repository; the title and body are written for that repository",
         "category": "github",
+        "parameters": [
+            {"name": "repository", "type": "string", "required": False, "description": "owner/repo (or pass owner + repo)"},
+            {"name": "owner", "type": "string", "required": False, "description": "Repository owner"},
+            {"name": "repo", "type": "string", "required": False, "description": "Repository name"},
+            {"name": "problem", "type": "string", "required": True, "description": "What is wrong, observed in this repository"},
+            {"name": "evidence", "type": "string", "required": False, "description": "Concrete evidence: quoted text, file, line, output"},
+            {"name": "files", "type": "array", "required": False, "description": "Files involved"},
+            {"name": "labels", "type": "array", "required": False, "description": "Labels to apply"},
+            {"name": "title_hint", "type": "string", "required": False, "description": "Optional subject-line hint"},
+        ],
     },
     {
         "name": "open_release_note_builder",
@@ -159,12 +169,83 @@ BUILTIN_SKILLS: List[Dict[str, Any]] = [
         ],
     },
     {
+        "name": "web3_create_issue",
+        "description": "File an issue in a repository; the title and body are written from the reported problem and the repository's own docs",
+        "category": "web3",
+        "parameters": [
+            {"name": "owner", "type": "string", "required": True, "description": "Repository owner"},
+            {"name": "repo", "type": "string", "required": True, "description": "Repository name"},
+            {"name": "problem", "type": "string", "required": True, "description": "What is wrong, observed in this repository"},
+            {"name": "evidence", "type": "string", "required": False, "description": "Concrete evidence: quoted text, file, line, output"},
+            {"name": "files", "type": "array", "required": False, "description": "Files involved"},
+            {"name": "labels", "type": "array", "required": False, "description": "Labels to apply"},
+            {"name": "title_hint", "type": "string", "required": False, "description": "Optional subject-line hint"},
+        ],
+    },
+    {
         "name": "web3_batch_farm",
         "description": "Batch process multiple Web3 projects for airdrop farming",
         "category": "web3",
         "parameters": [
             {"name": "projects", "type": "array", "required": True, "description": "List of {owner, repo} objects"},
             {"name": "create_prs", "type": "boolean", "required": False, "description": "Create PRs for each (default: true)"},
+        ],
+    },
+    {
+        "name": "web3_autopilot",
+        "description": "Unattended loop: search GitHub, fix confirmed typos and explicit doc bugs (broken links stated in the issue), and open one PR. create_pr defaults to true; pass false to audit only.",
+        "category": "web3",
+        "parameters": [
+            {"name": "days", "type": "integer", "required": False, "description": "Recent activity window (default: 30)"},
+            {"name": "min_stars", "type": "integer", "required": False, "description": "Minimum stars (default: 50)"},
+            {"name": "search_limit", "type": "integer", "required": False, "description": "Repos to consider (default: 10)"},
+            {"name": "max_prs", "type": "integer", "required": False, "description": "Cap on PRs opened per run (default: 1)"},
+            {"name": "create_pr", "type": "boolean", "required": False, "description": "Open a PR for one qualifying hit (default: true). Pass false to audit only."},
+            {"name": "min_score", "type": "number", "required": False, "description": "Minimum friendliness score (default: 0)"},
+            {"name": "kinds", "type": "array", "required": False,
+             "description": "Work kinds to run: typo / issue / translation / bug / security (default: all)"},
+        ],
+    },
+    {
+        "name": "repo_memory_block",
+        "description": "Block a repository or organization so the agent never analyzes it or opens PRs against it again.",
+        "category": "web3",
+        "parameters": [
+            {"name": "target", "type": "string", "required": True, "description": "owner/repo or owner"},
+            {"name": "reason", "type": "string", "required": False, "description": "Why it is blocked"},
+            {"name": "days", "type": "integer", "required": False, "description": "Temporary block length; omit for permanent"},
+        ],
+    },
+    {
+        "name": "repo_memory_unblock",
+        "description": "Remove a repository or organization from the blocklist.",
+        "category": "web3",
+        "parameters": [
+            {"name": "target", "type": "string", "required": True, "description": "owner/repo or owner"},
+        ],
+    },
+    {
+        "name": "pr_quality_check",
+        "description": "Dry-run the PR quality gate for a proposed change and report pass/fail plus reasons.",
+        "category": "web3",
+        "parameters": [
+            {"name": "kind", "type": "string", "required": True},
+            {"name": "repo", "type": "string", "required": True, "description": "owner/repo"},
+            {"name": "path", "type": "string", "required": False},
+            {"name": "typos_fixed", "type": "integer", "required": False},
+            {"name": "files_changed", "type": "integer", "required": False},
+            {"name": "stars", "type": "integer", "required": False},
+            {"name": "title", "type": "string", "required": False},
+            {"name": "body", "type": "string", "required": False},
+        ],
+    },
+    {
+        "name": "repo_memory_status",
+        "description": "Show per-kind progress for a repository and the current blocklist.",
+        "category": "web3",
+        "parameters": [
+            {"name": "owner", "type": "string", "required": False},
+            {"name": "repo", "type": "string", "required": False},
         ],
     },
 ]

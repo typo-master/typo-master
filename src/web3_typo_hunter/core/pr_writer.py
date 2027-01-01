@@ -98,6 +98,20 @@ _BAD_LINE_MARKERS = (
     "as an ai",
 )
 
+# issue 正文由 AI 现场写，但它不该拿来当「问题标题」的泛化开头：
+# 这些句式在任何仓库都能用，等于把 issue 变成模板，命中即拦（本地兜底也不许出现）。
+_GENERIC_ISSUE_OPENERS = (
+    "we should",
+    "would be nice",
+    "it would be great",
+    "i noticed that",
+    "i found that",
+    "希望项目",
+    "建议项目",
+    "建议增加",
+    "感觉可以",
+)
+
 
 @dataclass(frozen=True)
 class LanguageDecision:
@@ -111,6 +125,16 @@ class LanguageDecision:
 @dataclass(frozen=True)
 class PRContent:
     """生成好的 PR 文本。"""
+
+    title: str
+    body: str
+    language: str
+    generated_by: str
+
+
+@dataclass(frozen=True)
+class IssueContent:
+    """生成好的 issue 文本。"""
 
     title: str
     body: str
@@ -336,6 +360,9 @@ class PRContentWriter:
             language=decision.language,
             target_lang=target_lang,
             details=details,
+            context=context,
+            owner=owner,
+            repo=repo,
         )
 
     def _llm_enabled(self) -> bool:
@@ -570,7 +597,7 @@ class PRContentWriter:
         return cjk <= 3
 
     # ------------------------------------------------------------------ #
-    # 模板兜底
+    # 兜底文案：用改动现场的证据拼，不再套通用模板
     # ------------------------------------------------------------------ #
     def _fallback(
         self,
@@ -584,90 +611,660 @@ class PRContentWriter:
         language: str,
         target_lang: Optional[str] = None,
         details: Optional[str] = None,
+        context: Optional[str] = None,
+        owner: str = "",
+        repo: str = "",
     ) -> PRContent:
-        issue_number = (issue or {}).get("number")
-        issue_title = ((issue or {}).get("title") or "").strip()
-        summary = (details or "").strip().splitlines()
-        summary_line = summary[0].strip(" -") if summary else ""
+        """LLM 拿不到时的兜底。
 
+        历史实现是一段所有仓库共用的固定文案（"仅文档修改，不影响功能。"），
+        同一仓库连提两条 PR 逐字相同，维护者一眼识别为批量模板。这里改成只用
+        **这次改动的现场证据**（改到的文件、错词与正确写法、改动前后的原句、
+        issue 标题、翻译源文件）拼出一条短正文：没有现场证据就说得更少，绝不
+        用一句放之四海皆准的收尾句凑长度。
+        """
+        evidence = _ChangeEvidence(
+            path=path,
+            wrong=wrong,
+            right=right,
+            files=list(files or []),
+            details=details,
+            context=context,
+            issue_number=(issue or {}).get("number"),
+            issue_title=((issue or {}).get("title") or "").strip(),
+        )
+
+        ordinal = _repo_pr_ordinal(owner, repo) if owner and repo else 0
         if language == LANGUAGE_ZH:
-            if kind == "translation":
-                lang = translation_language_label(target_lang, language) if target_lang else ""
-                title = f"docs: 添加 README 的{lang}翻译"
-                body = (
-                    f"## 修改内容\n\n- 新增 `{path}`，为 `README.md` 的{lang}翻译版本。\n\n"
-                    "不修改原有内容，仅新增翻译文件。"
+            title, lines = _fallback_zh(kind, evidence, target_lang, ordinal)
+        else:
+            title, lines = _fallback_en(kind, evidence, target_lang, ordinal)
+        body = "\n".join(line for line in lines if line).strip()
+        return PRContent(
+            title=title, body=body, language=language, generated_by="fallback"
+        )
+
+
+class IssueContentWriter(PRContentWriter):
+    """按仓库语言与语气现场写 issue 标题/正文。
+
+    与 PR 文案同源：语言判断（CONTRIBUTING / PR 模板 / README）、仓库文档与
+    历史反馈都复用 ``PRContentWriter`` 的同一套实现，避免两套口径各说各话。
+    差别只在写作语境：issue 要写清**问题本身**（哪里、什么现象、为什么是问题、
+    怎么复现），不是「我改了什么」。禁止固定模板与 AI 署名，LLM 不可用时用
+    现场证据拼一条短正文。
+    """
+
+    def _issue_samples(self, owner: str, repo: str) -> list:
+        """近期 issue 只作语气样本，用来对齐本仓讨论问题的写法。"""
+        key = f"{owner}/{repo}:issues"
+        cached = self._docs_cache.get(key)
+        if isinstance(cached, list):
+            return cached
+        samples: list = []
+        if self._llm_enabled():
+            getter = getattr(self.github, "get_issues", None)
+            if callable(getter):
+                try:
+                    rows = getter(owner, repo, state="all", per_page=5) or []
+                except Exception as exc:  # noqa: BLE001 - 样本读取失败不应阻断
+                    logger.debug("读取近期 issue 失败 %s/%s: %s", owner, repo, exc)
+                    rows = []
+                samples = [row for row in rows if isinstance(row, dict)][:5]
+        self._docs_cache[key] = samples
+        return samples
+
+    def generate(
+        self,
+        *,
+        owner: str,
+        repo: str,
+        problem: str,
+        evidence: Optional[str] = None,
+        files: Optional[list] = None,
+        title_hint: Optional[str] = None,
+        labels: Optional[list] = None,
+    ) -> IssueContent:
+        decision = self.detect_language(owner, repo)
+        if self._llm_enabled():
+            attempts = 3
+            for attempt in range(attempts):
+                content = self._llm_generate_issue(
+                    owner=owner,
+                    repo=repo,
+                    problem=problem,
+                    evidence=evidence,
+                    files=files,
+                    title_hint=title_hint,
+                    labels=labels,
+                    decision=decision,
+                    retry=attempt > 0,
                 )
-            elif kind == "issue_fix":
-                title = f"修复 #{issue_number}：{issue_title}" if issue_number else f"修复：{issue_title or path}"
-                body = (
-                    f"## 修改内容\n\n{summary_line or '完成 issue 描述的修复。'}\n\n"
-                    f"修改文件：\n" + "\n".join(f"- `{item}`" for item in (files or [])[:10])
-                )
-            elif kind in {"issue", "docs"}:
-                title = f"修复文档链接：{right or path}"
-                body = (
-                    f"## 修改内容\n\n- 修正 `{path}` 中的失效链接，改为 `{right}`。\n\n"
-                    "仅文档修改，不影响功能。"
-                )
-            elif kind == "typo_batch":
-                names = "、".join(f"`{item}`" for item in (files or [])[:5]) or f"`{path}`"
-                title = f"修正文档中的拼写错误（{len(files or []) or 1} 个文件）"
-                body = f"## 修改内容\n\n- 修正 {names} 中的拼写错误。\n\n仅文档修改，不影响功能。"
-            elif kind == "bug":
-                title = f"修复 `{path}` 中的缺陷：{wrong} → {right}"
-                body = (
-                    f"## 修改内容\n\n- `{path}` 中的 `{wrong}` 改为 `{right}`，避免吞掉异常、掩盖真正的错误。\n\n"
-                    "一处小改动，不改变正常行为。"
-                )
-            else:
-                title = f"修正拼写错误：{wrong} → {right}（{path}）"
-                body = (
-                    f"## 修改内容\n\n- 将 `{path}` 中的 `{wrong}` 修正为 `{right}`。\n\n"
-                    "仅文档修改，不影响功能。"
+                if content is not None and self._language_ok(content, decision.language):
+                    return content
+                last = attempt == attempts - 1
+                logger.info(
+                    "LLM 没有返回可用的 issue 文案（%s），%s",
+                    "语言不符" if content is not None else "空或含模板痕迹",
+                    "改用现场兜底" if last else "重试",
                 )
         else:
-            if kind == "translation":
-                lang = translation_language_label(target_lang, language) if target_lang else "translated"
-                title = f"docs: add {lang} translation of README"
-                body = (
-                    f"## Summary\n\n- Adds `{path}`, a {lang} translation of `README.md`.\n\n"
-                    "No source content is modified; this only adds a translation file."
-                )
-            elif kind == "issue_fix":
-                title = f"Fix #{issue_number}: {issue_title}" if issue_number else f"Fix: {issue_title or path}"
-                body = (
-                    f"## Summary\n\n{summary_line or 'Addresses the reported issue.'}\n\n"
-                    "Files changed:\n" + "\n".join(f"- `{item}`" for item in (files or [])[:10])
-                )
-            elif kind in {"issue", "docs"}:
-                title = f"Fix broken link to {right or path}"
-                body = (
-                    f"## Summary\n\n- Corrects the broken link in `{path}` to point at `{right}`.\n\n"
-                    "Documentation-only change; no functional behavior is affected."
-                )
-            elif kind == "typo_batch":
-                names = ", ".join(f"`{item}`" for item in (files or [])[:5]) or f"`{path}`"
-                count = len(files or []) or 1
-                title = f"Fix typos in {count} documentation file{'s' if count != 1 else ''}"
-                body = (
-                    f"## Summary\n\n- Corrects spelling errors in {names}.\n\n"
-                    "Documentation-only change; no functional behavior is affected."
-                )
-            elif kind == "bug":
-                title = f"Fix `{wrong}` in {path}"
-                body = (
-                    f"## Summary\n\n- In `{path}`, `{wrong}` becomes `{right}`. "
-                    "The old form swallows errors and can hide real failures.\n\n"
-                    "Small change; normal behavior is unchanged."
-                )
-            else:
-                title = f"Fix typo: {wrong} → {right} in {path}"
-                body = (
-                    f"## Summary\n\n- Corrects `{wrong}` to `{right}` in `{path}`.\n\n"
-                    "Documentation-only change; no functional behavior is affected."
-                )
-        return PRContent(title=title, body=body, language=language, generated_by="fallback")
+            logger.info("LLM 未启用，使用现场兜底生成 issue 文案")
+        return self._fallback_issue(
+            problem=problem,
+            evidence=evidence,
+            files=files,
+            title_hint=title_hint,
+            language=decision.language,
+            owner=owner,
+            repo=repo,
+        )
+
+    def _llm_generate_issue(
+        self,
+        *,
+        owner: str,
+        repo: str,
+        problem: str,
+        evidence: Optional[str],
+        files: Optional[list],
+        title_hint: Optional[str],
+        labels: Optional[list],
+        decision: LanguageDecision,
+        retry: bool,
+    ) -> Optional[IssueContent]:
+        language_name = "English" if decision.language == LANGUAGE_EN else "Simplified Chinese"
+        system_prompt = (
+            f"You are a contributor filing an issue in {owner}/{repo}. "
+            "Write the title and body in the project's own voice. Infer tone, formality, "
+            "length, and formatting habits from the README, CONTRIBUTING guide, and recent "
+            "issues provided in the prompt. Match that style exactly; never fall back to a "
+            "generic assistant voice or a fixed template. The title and body must stand on "
+            "their own for a maintainer who cannot see this prompt. "
+            "Return valid JSON only, with no markdown fences. "
+            "Report what you actually observed; do not invent repro steps, versions, or logs. "
+            "Do not mention AI, bots, or automation. Do not add generated-by footers."
+        )
+        if retry:
+            system_prompt += (
+                f" The previous answer was not written in {language_name} or opened with a "
+                "generic preamble. Write this answer entirely in "
+                f"{language_name} and start from the concrete problem itself."
+            )
+
+        docs = self._repo_docs(owner, repo)
+        readme = docs.get("readme") or ""
+        contributing = (docs.get("contributing") or {}).get("text") or ""
+        repo_info = self._repo_info(owner, repo)
+        samples = self._issue_samples(owner, repo)
+
+        sections = [
+            f"Repository: {owner}/{repo}",
+            f"Repository description: {repo_info.get('description') or '(none)'}",
+            f"Primary code language: {repo_info.get('language') or '(unknown)'}",
+            f"Required issue language: {language_name}",
+            f"Language evidence: {decision.reason}",
+        ]
+        if readme:
+            sections.append("README excerpt (voice/style reference):\n" + readme.strip()[:1200])
+        if samples:
+            blocks = []
+            for index, sample in enumerate(samples, start=1):
+                title = (sample.get("title") or "").strip()
+                body = (sample.get("body") or "").strip()
+                state = str(sample.get("state") or "").strip()
+                block = f"{index}. [{state or 'issue'}] {title}"
+                if body:
+                    block += f"\n{body[:500]}"
+                blocks.append(block)
+            sections.append(
+                "Recent issues in this repository (voice/style reference only; do not copy their content):\n\n"
+                + "\n\n".join(blocks)
+            )
+        if title_hint:
+            sections.append(f"Working subject line (rewrite to fit this repo's voice): {title_hint}")
+        if problem:
+            sections.append("The problem being reported:\n" + str(problem).strip()[:2000])
+        if evidence:
+            sections.append("Observed evidence (quote what is actually visible):\n" + str(evidence).strip()[:2000])
+        if files:
+            sections.append("Files involved:\n" + "\n".join(f"- {item}" for item in files))
+        if labels:
+            sections.append(
+                "Labels this repository uses for such issues (relevance hint only): "
+                + ", ".join(str(item) for item in labels)
+            )
+        if contributing:
+            sections.append("CONTRIBUTING excerpt:\n" + contributing.strip()[:1500])
+
+        past = self._past_pr_feedback(owner, repo)
+        if past.get("merged") or past.get("rejected") or past.get("reason"):
+            block = ["Past outcomes of our own contributions in this repository:"]
+            for item in past["merged"][:2]:
+                block.append(f"- MERGED (maintainers accepted this style): {item}")
+            for item in past["rejected"][:2]:
+                block.append(f"- CLOSED/REJECTED (avoid this style): {item}")
+            for item in past.get("reason") or []:
+                block.append(f"- MAINTAINER FEEDBACK (do not repeat what triggered this): {item}")
+            sections.append("\n".join(block))
+
+        sections.append(
+            "Write an issue title and body.\n"
+            f"- Write entirely in {language_name}. Keep code identifiers, paths, and commands unchanged.\n"
+            "- Voice: copy the tone, formality, and formatting habits visible in the README, "
+            "CONTRIBUTING guide, and recent issues. If they are terse, be terse; if they are formal, "
+            "be formal. Do not default to a generic, overly enthusiastic, or corporate assistant tone.\n"
+            "- Title: name the concrete problem in this repository (file, command, or behavior); match the "
+            "length and phrasing style of the recent issue titles; no trailing period; keep quotes, "
+            "backticks, and brackets balanced.\n"
+            "- Body: open with the concrete problem, not a generic preamble such as 'I noticed that', "
+            "'It would be nice', 'We should'. Say where it is (file/section), what happens, and why it "
+            "matters, quoting the original text or command once. Add repro or version details only when "
+            "the evidence provides them; never invent them.\n"
+            "- Make it specific to this repository, not a reusable template. Do not echo prompt labels "
+            "such as 'The problem being reported:' or 'Observed evidence:' verbatim.\n"
+            "- Keep it short: one or two paragraphs. Skip headings, bullet lists, and section labels "
+            "unless the repository's own issue style requires them.\n"
+            "- Do not mention how the problem was found (search, automation, scanning, this agent), "
+            "and do not add sign-offs, thanks, or well-wishes to the project.\n"
+            'Return exactly: {"title": "...", "body": "..."}'
+        )
+
+        try:
+            result = self.llm.generate_text(
+                system_prompt=system_prompt,
+                user_prompt="\n\n".join(sections),
+                temperature=0.4,
+                max_output_tokens=1200,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("LLM 生成 issue 文案失败: %s", exc)
+            return None
+        if not result.get("success"):
+            logger.warning("LLM 生成 issue 文案失败: %s", result.get("error"))
+            return None
+
+        data = _parse_json_object(result.get("text") or "")
+        if not isinstance(data, dict):
+            logger.warning("LLM 没有返回合法 JSON，改用现场兜底")
+            return None
+
+        title = _balance_title_quotes(_clean_title(data.get("title")), decision.language)
+        body = _clean_body(data.get("body"))
+        if not title or not body:
+            logger.warning("LLM 返回的 issue 标题或正文为空，改用现场兜底")
+            return None
+        if _generic_issue_opener(f"{title}\n{body}"):
+            logger.info("LLM issue 文案以泛化开头，重试")
+            return None
+        return IssueContent(
+            title=title, body=body, language=decision.language, generated_by="llm"
+        )
+
+    def _fallback_issue(
+        self,
+        *,
+        problem: str,
+        evidence: Optional[str],
+        files: Optional[list],
+        title_hint: Optional[str],
+        language: str,
+        owner: str = "",
+        repo: str = "",
+    ) -> IssueContent:
+        """LLM 拿不到时的现场兜底：只用这次要报的问题证据，不写通用话术。"""
+        ordinal = _repo_pr_ordinal(owner, repo) if owner and repo else 0
+        payload = _IssueEvidence(
+            problem=problem,
+            evidence=evidence,
+            files=list(files or []),
+            title_hint=title_hint,
+        )
+        if language == LANGUAGE_ZH:
+            title, lines = _fallback_issue_zh(payload, ordinal)
+        else:
+            title, lines = _fallback_issue_en(payload, ordinal)
+        body = "\n".join(line for line in lines if line).strip()
+        return IssueContent(
+            title=title, body=body, language=language, generated_by="fallback"
+        )
+
+
+@dataclass(frozen=True)
+class _IssueEvidence:
+    """issue 兜底文案能用的全部现场证据；缺什么就少写什么。"""
+
+    problem: str = ""
+    evidence: Optional[str] = None
+    files: list = None  # type: ignore[assignment]
+    title_hint: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        if self.files is None:
+            object.__setattr__(self, "files", [])
+
+    def first_sentence(self, limit: int = 100) -> str:
+        text = (self.problem or "").strip()
+        if not text:
+            return ""
+        for sep in ("。", "．", ". ", "\n", "；", ";", "！", "!"):
+            index = text.find(sep)
+            if 0 < index <= limit:
+                return text[: index + len(sep)].strip()
+        return text[:limit].strip()
+
+    def detail(self, limit: int = 220) -> str:
+        text = (self.evidence or "").strip()
+        if not text:
+            return ""
+        return " ".join(text.split())[:limit]
+
+    def file_names(self, limit: int = 5) -> list:
+        return [str(item) for item in self.files[:limit] if str(item).strip()]
+
+
+_EN_ISSUE_CODA = (
+    "Happy to help narrow it down if more detail is useful.",
+    "Reporting it here so it can be tracked; the surrounding text is unchanged.",
+    "If this is intended behavior, a short note in the docs would settle it.",
+)
+_ZH_ISSUE_CODA = (
+    "需要的话我可以补更多细节。",
+    "先记在这里便于跟进，正文其余内容未动。",
+    "如果这是有意为之，文档里加一句说明就能避免后来的人再踩。",
+)
+
+
+def _issue_coda_pool(language: str) -> tuple:
+    return _ZH_ISSUE_CODA if language == LANGUAGE_ZH else _EN_ISSUE_CODA
+
+
+def _generic_issue_opener(text: str) -> Optional[str]:
+    """正文/标题是否以放之四海皆准的泛化句式开头。返回命中的开头。"""
+    for raw in (text or "").splitlines():
+        line = raw.strip().lstrip("-*# ").strip()
+        if not line:
+            continue
+        low = line.lower()
+        for opener in _GENERIC_ISSUE_OPENERS:
+            if low.startswith(opener):
+                return opener
+        return None
+    return None
+
+
+def _fallback_issue_zh(ev: "_IssueEvidence", ordinal: int) -> tuple:
+    coda = _issue_coda_pool(LANGUAGE_ZH)[ordinal % len(_ZH_ISSUE_CODA)] if ordinal else ""
+    title = ev.title_hint or ev.first_sentence(60) or "报告一个文档问题"
+    title = _clean_title(title) or "报告一个文档问题"
+    lines: list = []
+    if ev.problem:
+        lines.append(ev.problem.strip())
+    detail = ev.detail()
+    if detail:
+        lines.append(f"看到的原文：`{detail}`")
+    names = ev.file_names()
+    if names:
+        lines.append("涉及文件：" + "、".join(f"`{item}`" for item in names) + "。")
+    if coda:
+        lines.append(coda)
+    return title, lines
+
+
+def _fallback_issue_en(ev: "_IssueEvidence", ordinal: int) -> tuple:
+    coda = _issue_coda_pool(LANGUAGE_EN)[ordinal % len(_EN_ISSUE_CODA)] if ordinal else ""
+    title = ev.title_hint or ev.first_sentence(60) or "Report a documentation problem"
+    title = _clean_title(title) or "Report a documentation problem"
+    lines: list = []
+    if ev.problem:
+        lines.append(ev.problem.strip())
+    detail = ev.detail()
+    if detail:
+        lines.append(f"The text as it stands: `{detail}`")
+    names = ev.file_names()
+    if names:
+        lines.append("Files involved: " + ", ".join(f"`{item}`" for item in names) + ".")
+    if coda:
+        lines.append(coda)
+    return title, lines
+
+
+@dataclass(frozen=True)
+class _ChangeEvidence:
+    """兜底文案能用的全部现场证据；缺什么就少写什么，不做假设。"""
+
+    path: str = ""
+    wrong: Optional[str] = None
+    right: Optional[str] = None
+    files: list = None  # type: ignore[assignment]
+    details: Optional[str] = None
+    context: Optional[str] = None
+    issue_number: Optional[int] = None
+    issue_title: str = ""
+
+    def __post_init__(self) -> None:
+        if self.files is None:
+            object.__setattr__(self, "files", [])
+
+    def file_list(self, limit: int = 10) -> list:
+        return list(self.files)[:limit] or ([self.path] if self.path else [])
+
+    def pairs(self) -> list:
+        """从 details 里抽出 ``(错词, 正确写法)`` 对，最多 5 条。"""
+        found = []
+        for raw in (self.details or "").splitlines():
+            match = _PAIR_LINE_RE.search(raw)
+            if not match:
+                continue
+            pair = (match.group("wrong"), match.group("right"))
+            if pair not in found:
+                found.append(pair)
+        if not found and self.wrong and self.right:
+            found.append((self.wrong, self.right))
+        return found[:5]
+
+    def quote(self, limit: int = 220) -> str:
+        """改动处的原句。取 context 里真正含错词的那一行，没有就取第一行非空。"""
+        lines = [line.strip() for line in (self.context or "").splitlines() if line.strip()]
+        if not lines:
+            return ""
+        if self.wrong:
+            needle = str(self.wrong).lower()
+            for line in lines:
+                if needle in line.lower():
+                    return line[:limit]
+        return lines[0][:limit]
+
+    def summary_lines(self) -> list:
+        """details 里去掉 ``- `x` -> `y``` 这类已被结构化引用过的行后剩下的描述。"""
+        kept = []
+        for raw in (self.details or "").splitlines():
+            line = raw.strip().lstrip("-").strip()
+            if not line or line.startswith("#") or _PAIR_LINE_RE.search(raw):
+                continue
+            kept.append(line)
+        return kept[:4]
+
+
+_PAIR_LINE_RE = re.compile(
+    r"`(?P<wrong>[^`]{1,40})`\s*(?:->|→|=>|to)\s*`(?P<right>[^`]{1,40})`"
+)
+
+# 兜底文案的措辞池。同一仓库连提两条 PR 时按"本仓第几条"轮换，避免逐字复读；
+# 整个池子都不含"仅文档修改""祝项目越来越好"这类与仓库无关的通用收尾。
+_EN_CODA = (
+    "Worth checking against the surrounding text before merging.",
+    "Only the quoted wording changes; the rest of the file is untouched.",
+    "If the wording should stay as it was, say so and I will drop it.",
+)
+_ZH_CODA = (
+    "改动只涉及引用的那一处措辞，可以对着上下文复核后再合。",
+    "原文其他内容未动，只改了这一处的字样。",
+    "如果这处措辞有意保留原样，告诉我一声我就撤回。",
+)
+
+
+def _repo_pr_ordinal(owner: str, repo: str) -> int:
+    """本仓已有几条提交记录，用来给同仓连续兜底文案换措辞。
+
+    读取失败返回 0：宁可重复一次，也不要因为记忆库读不了就放弃生成。
+    """
+    try:
+        from .pr_memory import repo_memory
+
+        return int(repo_memory(f"{owner}/{repo}").get("prs_created") or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _coda_pool(language: str) -> tuple:
+    return _ZH_CODA if language == LANGUAGE_ZH else _EN_CODA
+
+
+def _fallback_zh(kind: str, ev: "_ChangeEvidence", target_lang: Optional[str], ordinal: int) -> tuple:
+    """中文兜底：标题点明改动，正文只写现场证据。"""
+    coda = _coda_pool(LANGUAGE_ZH)[ordinal % len(_ZH_CODA)] if ordinal else ""
+    files = ev.file_list()
+    pairs = ev.pairs()
+    quote = ev.quote()
+    lines: list = []
+
+    def _where() -> str:
+        if not files:
+            return ""
+        names = "、".join(f"`{item}`" for item in files[:5])
+        return f"改动文件：{names}。" if names else ""
+
+    if kind == "translation":
+        lang = translation_language_label(target_lang, LANGUAGE_ZH) if target_lang else "翻译"
+        title = f"docs: 添加 README 的{lang}翻译"
+        if ev.path:
+            lines.append(f"新增 `{ev.path}`，内容是 `README.md` 的{lang}版本，原文件未改动。")
+        if coda:
+            lines.append(coda)
+        return title, lines
+
+    if kind == "issue_fix":
+        title = f"修复 #{ev.issue_number}：{ev.issue_title}" if ev.issue_number else f"修复：{ev.issue_title or ev.path}"
+        about = ev.issue_title or ev.path
+        lines.append(f"对应 issue {('#' + str(ev.issue_number)) if ev.issue_number else ''}：{about}。".replace("：：", "："))
+        for item in ev.summary_lines():
+            lines.append(f"- {item}")
+        if _where():
+            lines.append(_where())
+        if quote:
+            lines.append(f"改动位置附近原文：`{quote}`")
+        if coda:
+            lines.append(coda)
+        return title, lines
+
+    if kind in {"issue", "docs"}:
+        title = f"修复文档链接：{ev.right or ev.path}"
+        if ev.path and ev.right:
+            lines.append(f"`{ev.path}` 里指向 `{ev.right}` 的链接原本是失效的，已改成可访问的目标。")
+        elif ev.path:
+            lines.append(f"修正 `{ev.path}` 中的失效链接。")
+        if quote:
+            lines.append(f"出问题的原文：`{quote}`")
+        if coda:
+            lines.append(coda)
+        return title, lines
+
+    if kind == "typo_batch":
+        count = len(files) or (1 if ev.path else 0)
+        title = f"修正拼写：{'、'.join(files[:3])}" if files else "修正拼写"
+        if count > 3:
+            title = f"修正 {count} 个文件中的拼写错误"
+        if not files and not pairs and ev.path:
+            lines.append(f"修正 `{ev.path}` 中的拼写。")
+        if pairs:
+            lines.append("改动的字样：")
+            for wrong, right in pairs:
+                lines.append(f"- `{wrong}` -> `{right}`")
+        if _where():
+            lines.append(_where())
+        if quote:
+            lines.append(f"其中一处原句：`{quote}`")
+        if coda:
+            lines.append(coda)
+        return title, lines
+
+    if kind == "bug":
+        title = f"修复 `{ev.path}` 中的缺陷：{ev.wrong} → {ev.right}"
+        if ev.path and ev.wrong and ev.right:
+            lines.append(f"`{ev.path}` 里的 `{ev.wrong}` 换成 `{ev.right}`，避免裸 `except:` 吞掉异常、把真正的故障藏起来。")
+        if quote:
+            lines.append(f"原代码：`{quote}`")
+        if coda:
+            lines.append(coda)
+        return title, lines
+
+    title = (
+        f"修正拼写：{ev.wrong} → {ev.right}（{ev.path}）"
+        if ev.wrong and ev.right and ev.path
+        else (f"修正拼写：{ev.wrong} → {ev.right}" if ev.wrong and ev.right else f"修正 `{ev.path}` 中的拼写")
+    )
+    if ev.wrong and ev.right:
+        where = f"`{ev.path}` 中" if ev.path else "文中"
+        lines.append(f"{where}的 `{ev.wrong}` 应写作 `{ev.right}`。")
+    if quote:
+        lines.append(f"原句：`{quote}`")
+    if coda:
+        lines.append(coda)
+    return title, lines
+
+
+def _fallback_en(kind: str, ev: "_ChangeEvidence", target_lang: Optional[str], ordinal: int) -> tuple:
+    """英文兜底：标题点明改动，正文只写现场证据。"""
+    coda = _coda_pool(LANGUAGE_EN)[ordinal % len(_EN_CODA)] if ordinal else ""
+    files = ev.file_list()
+    pairs = ev.pairs()
+    quote = ev.quote()
+    lines: list = []
+
+    def _where() -> str:
+        if not files:
+            return ""
+        names = ", ".join(f"`{item}`" for item in files[:5])
+        return f"Files changed: {names}."
+
+    if kind == "translation":
+        lang = translation_language_label(target_lang, LANGUAGE_EN) if target_lang else "translated"
+        title = f"docs: add {lang} translation of README"
+        if ev.path:
+            lines.append(f"Adds `{ev.path}` as the {lang} rendering of `README.md`; the source file is untouched.")
+        if coda:
+            lines.append(coda)
+        return title, lines
+
+    if kind == "issue_fix":
+        title = f"Fix #{ev.issue_number}: {ev.issue_title}" if ev.issue_number else f"Fix: {ev.issue_title or ev.path}"
+        ref = f"#{ev.issue_number}" if ev.issue_number else "the reported issue"
+        lines.append(f"Addresses {ref}: {ev.issue_title or ev.path}.")
+        for item in ev.summary_lines():
+            lines.append(f"- {item}")
+        if _where():
+            lines.append(_where())
+        if quote:
+            lines.append(f"The code at the changed spot reads: `{quote}`")
+        if coda:
+            lines.append(coda)
+        return title, lines
+
+    if kind in {"issue", "docs"}:
+        title = f"Fix broken link to {ev.right or ev.path}"
+        if ev.path and ev.right:
+            lines.append(f"`{ev.path}` pointed at `{ev.right}` through a dead link; it now resolves.")
+        elif ev.path:
+            lines.append(f"Fixes the dead link in `{ev.path}`.")
+        if quote:
+            lines.append(f"The offending line reads: `{quote}`")
+        if coda:
+            lines.append(coda)
+        return title, lines
+
+    if kind == "typo_batch":
+        count = len(files) or (1 if ev.path else 0)
+        title = f"Fix typos in {', '.join(files[:3])}" if files else "Fix typos"
+        if count > 3:
+            title = f"Fix typos across {count} files"
+        if not files and not pairs and ev.path:
+            lines.append(f"Corrects the spelling in `{ev.path}`.")
+        if pairs:
+            lines.append("Wording corrected:")
+            for wrong, right in pairs:
+                lines.append(f"- `{wrong}` -> `{right}`")
+        if _where():
+            lines.append(_where())
+        if quote:
+            lines.append(f"One of the original lines: `{quote}`")
+        if coda:
+            lines.append(coda)
+        return title, lines
+
+    if kind == "bug":
+        title = f"Fix `{ev.wrong}` in {ev.path}"
+        if ev.path and ev.wrong and ev.right:
+            lines.append(f"In `{ev.path}`, `{ev.wrong}` becomes `{ev.right}`, so real failures stop being swallowed.")
+        if quote:
+            lines.append(f"The old code reads: `{quote}`")
+        if coda:
+            lines.append(coda)
+        return title, lines
+
+    title = (
+        f"Fix typo: {ev.wrong} -> {ev.right} in {ev.path}"
+        if ev.wrong and ev.right and ev.path
+        else (f"Fix typo: {ev.wrong} -> {ev.right}" if ev.wrong and ev.right else f"Fix typo in {ev.path}")
+    )
+    if ev.wrong and ev.right:
+        where = f"In `{ev.path}`, " if ev.path else ""
+        lines.append(f"{where}`{ev.wrong}` is spelled `{ev.right}`.")
+    if quote:
+        lines.append(f"The original line: `{quote}`")
+    if coda:
+        lines.append(coda)
+    return title, lines
 
 
 def _parse_json_object(text: str) -> Optional[Dict[str, Any]]:

@@ -484,6 +484,7 @@ class TypoPipeline:
                 content_source=pr_result.get("pr_content_source"),
                 files_changed=len(pr_result.get("changes") or []) or 1,
                 title=pr_result.get("title"),
+                body=pr_result.get("body") or pr_result.get("pr_body"),
             )
         except Exception as exc:  # pragma: no cover
             logger.warning(f"Failed to record PR memory for {owner}/{repo}: {exc}")

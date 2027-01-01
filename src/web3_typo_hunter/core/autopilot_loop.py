@@ -185,92 +185,15 @@ def _gh_token() -> str:
     return _read_gh_auth_token()
 
 
-def _read_llm_config() -> Dict[str, Any]:
-    """读取 config.yml 的 llm 段。环境变量仍由 _load_llm 优先覆盖。"""
-    try:
-        import yaml
-
-        path = _ROOT / "config.yml"
-        if not path.is_file():
-            return {}
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        section = data.get("llm") if isinstance(data, dict) else None
-        return section if isinstance(section, dict) else {}
-    except Exception as exc:  # noqa: BLE001 - 配置错误不应阻断 autopilot
-        logger.info("读取 config.yml 的 LLM 配置失败: %s", exc)
-        return {}
-
-
-def _expand_config_value(value: Any) -> str:
-    if not isinstance(value, str):
-        return ""
-    value = value.strip()
-    if value.startswith("${") and value.endswith("}"):
-        value = os.environ.get(value[2:-1], "")
-    else:
-        value = os.path.expandvars(value)
-    value = value.strip()
-    return "" if "${" in value else value
-
-
 def _load_llm():
-    """按环境变量 > config.yml > 默认值构造 LLM 客户端。
+    """默认 LLM 客户端；构造逻辑收在 ``agent_framework.llm_defaults``。
 
-    之前的实现引用了不存在的 LLMClient 类，而且只在 issue/translation 模式
-    下加载，导致 typo PR 一直走固定模板。这里统一加载，供 PR 文案生成使用。
-    不可用时返回 None，调用方会退回对应语言的模板。
+    以前这里自己拼 LLMClientConfig，导致只有 autopilot 一条链路能拿到模型，
+    旧的产品链路只能回退固定模板。现在所有入口共用同一个构造器。
     """
-    try:
-        from src.agent_framework.llm_client import LLMClientConfig, OpenAICompatibleResponsesClient
-    except Exception as exc:  # noqa: BLE001
-        logger.info("LLM 客户端不可用，PR 文案使用模板: %s", exc)
-        return None
+    from src.agent_framework.llm_defaults import load_default_llm
 
-    config = _read_llm_config()
-    api_key = (os.environ.get("OPENAI_API_KEY") or _expand_config_value(config.get("api_key"))).strip()
-    base_url = (
-        os.environ.get("OPENAI_BASE_URL")
-        or _expand_config_value(config.get("base_url"))
-        or "https://api.openai.com"
-    ).strip()
-    model = (
-        os.environ.get("OPENAI_MODEL")
-        or _expand_config_value(config.get("model"))
-        or "gpt-5.4"
-    ).strip()
-
-    if not api_key:
-        logger.info("LLM 未配置（缺少 OPENAI_API_KEY），PR 文案使用模板")
-        return None
-
-    enabled_override = os.environ.get("LLM_ENABLED")
-    if enabled_override is not None and enabled_override.strip().lower() in {"0", "false", "no", "off"}:
-        logger.info("LLM_ENABLED 已关闭，PR 文案使用模板")
-        return None
-
-    try:
-        timeout = float(os.environ.get("OPENAI_TIMEOUT") or config.get("timeout") or 30)
-        max_tokens = int(
-            os.environ.get("OPENAI_MAX_OUTPUT_TOKENS") or config.get("max_output_tokens") or 800
-        )
-    except (TypeError, ValueError):
-        timeout, max_tokens = 30.0, 800
-
-    client = OpenAICompatibleResponsesClient(
-        LLMClientConfig(
-            enabled=True,
-            base_url=base_url,
-            api_key=api_key,
-            model=model,
-            timeout=max(1.0, min(timeout, 300.0)),
-            max_output_tokens=max(200, min(max_tokens, 10000)),
-        )
-    )
-    if not client.is_enabled:
-        logger.info("LLM 配置不完整，PR 文案使用模板")
-        return None
-    logger.info("LLM 已启用: model=%s base_url=%s", model, base_url)
-    return client
+    return load_default_llm()
 
 
 def build_parser() -> argparse.ArgumentParser:

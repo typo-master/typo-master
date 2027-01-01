@@ -4,6 +4,7 @@ PR Creator Agent - Creates pull requests for typo fixes
 This agent is responsible for creating pull requests for typo fixes.
 """
 
+import asyncio
 from typing import Any, Dict, List, Optional
 
 from ..agent_framework.base_agent import BaseAgent, AgentConfig
@@ -24,12 +25,13 @@ class PRCreatorAgent(BaseAgent):
     - Track PR status
     """
     
-    def __init__(self, github_token: Optional[str] = None):
+    def __init__(self, github_token: Optional[str] = None, llm_client: Optional[Any] = None):
         """
         Initialize PR creator agent
-        
+
         Args:
             github_token: GitHub API token
+            llm_client: 可选 LLM 客户端；有则按仓库语言实时生成 PR 文案
         """
         config = AgentConfig(
             name="PRCreatorAgent",
@@ -38,9 +40,10 @@ class PRCreatorAgent(BaseAgent):
             max_retries=3,
             timeout=300.0,
         )
-        
+
         super().__init__(config)
         self.github_token = github_token
+        self.llm_client = llm_client
     
     async def on_initialize(self) -> None:
         """Initialize agent and register tools"""
@@ -149,22 +152,14 @@ class PRCreatorAgent(BaseAgent):
         
         default_branch = default_branch_result.data
         
-        # Generate PR title and body
-        title_result = await self.tool_registry.invoke(
-            "generate_pr_title",
-            changes=changes,
+        # Generate PR title and body: 按仓库语言 + 实际改动实时生成，
+        # 不再使用固定的英文模板；LLM 不可用时由 PRContentWriter 退回对应语言模板。
+        title, body, language, content_source = await self._generate_pr_text(
+            owner, repo, changes, details_extra=task.get("pr_description", "")
         )
-        
-        body_result = await self.tool_registry.invoke(
-            "generate_pr_body",
-            changes=changes,
-        )
-        
-        if not title_result.success or not body_result.success:
+
+        if not title or not body:
             return {"error": "Failed to generate PR content"}
-        
-        title = title_result.data
-        body = body_result.data
         
         # Validate PR
         validation_result = await self.tool_registry.invoke(
@@ -212,8 +207,47 @@ class PRCreatorAgent(BaseAgent):
             "pr_number": pr_data.get("pr_number"),
             "pr_url": pr_data.get("url"),
             "title": title,
+            "body": body,
+            "pr_language": language,
+            "pr_content_source": content_source,
+            "changes": changes,
         }
-    
+
+    async def _generate_pr_text(
+        self,
+        owner: str,
+        repo: str,
+        changes: List[Dict[str, Any]],
+        details_extra: str = "",
+    ) -> tuple:
+        """按仓库语言实时生成 PR 标题和正文，失败时退回对应语言模板。"""
+        from ..web3_typo_hunter.core.github_client import GitHubClient
+        from ..web3_typo_hunter.core.pr_writer import PRContentWriter
+
+        files = [c.get("file", "") for c in changes if c.get("file")]
+        details = "\n".join(
+            f"- `{c.get('file')}`: {c.get('typos', 0)} typo(s) corrected"
+            for c in changes
+            if c.get("file")
+        )
+        if details_extra:
+            details = (details + "\n" + details_extra).strip()
+        writer = PRContentWriter(GitHubClient(token=self.github_token), self.llm_client)
+
+        loop = asyncio.get_event_loop()
+        content = await loop.run_in_executor(
+            None,
+            lambda: writer.generate(
+                owner=owner,
+                repo=repo,
+                path=files[0] if files else "",
+                kind="typo_batch",
+                files=files,
+                details=details,
+            ),
+        )
+        return content.title, content.body, content.language, content.generated_by
+
     async def _prepare_pr(self, task: Dict[str, Any]) -> Dict[str, Any]:
         """
         Prepare PR components
@@ -230,29 +264,19 @@ class PRCreatorAgent(BaseAgent):
         
         logger.info(f"Preparing PR for {owner}/{repo}")
         
-        # Generate PR title
-        title_result = await self.tool_registry.invoke(
-            "generate_pr_title",
-            changes=changes,
-        )
-        
-        # Generate PR body
-        body_result = await self.tool_registry.invoke(
-            "generate_pr_body",
-            changes=changes,
-        )
-        
+        title, body, _, _ = await self._generate_pr_text(owner, repo, changes)
+
         # Validate PR
         validation_result = await self.tool_registry.invoke(
             "validate_pr",
-            title=title_result.data if title_result.success else "",
-            body=body_result.data if body_result.success else "",
+            title=title,
+            body=body,
             changes=changes,
         )
-        
+
         return {
-            "title": title_result.data if title_result.success else "",
-            "body": body_result.data if body_result.success else "",
+            "title": title,
+            "body": body,
             "valid": validation_result.success,
             "errors": validation_result.data.get("errors", []) if validation_result.data else [],
         }

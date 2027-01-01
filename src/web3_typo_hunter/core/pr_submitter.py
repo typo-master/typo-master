@@ -16,7 +16,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
-from ..config.settings import PR_TEMPLATE
 from ..utils.logger import logger
 from .github_client import GitHubClient
 from .repo_workspace import RepoWorkspaceManager, Workspace
@@ -103,37 +102,3 @@ class PRSubmitter:
             message=result.get("message", "创建 PR 失败"),
             branch_name=ws.branch_name,
         )
-
-    # ------------------------------------------------------------------ #
-    # 适配不同蹭点类型的 PR 正文生成
-    # ------------------------------------------------------------------ #
-    @staticmethod
-    def build_typo_pr_body(fixed_files: List[str], fixes_detail: str = "") -> str:
-        """生成 typo 修复 PR 的正文。"""
-        files_section = "\n".join(f"- `{f}`" for f in fixed_files)
-        body = PR_TEMPLATE.format(fixed_files=files_section)
-        if fixes_detail:
-            body += "\n\n" + fixes_detail
-        return body
-
-    @staticmethod
-    def build_translation_pr_body(target_lang: str, target_filename: str, source_filename: str) -> str:
-        """生成翻译 PR 的正文。"""
-        return f"""## Add {target_lang} translation
-
-This PR adds a `{target_lang}` translation of `{source_filename}` as `{target_filename}`.
-
-The translation preserves code blocks, links, and structure of the original document.
-No source content is modified — only a new translation file is added.
-
-If the project already has a translation workflow, I'm happy to adjust the file location or naming convention to match.
-"""
-
-    @staticmethod
-    def build_issue_fix_pr_body(issue_number: Optional[int], issue_title: str, fix_summary: str) -> str:
-        """生成 issue 修复 PR 的正文。"""
-        ref = f"Closes #{issue_number}\n\n" if issue_number else ""
-        return f"""## Fix: {issue_title}
-
-{ref}{fix_summary}
-"""

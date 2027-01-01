@@ -176,13 +176,13 @@ class GitHubAPI:
     ) -> List[Dict[str, Any]]:
         """
         Get issues
-        
+
         Args:
             owner: Repository owner
             repo: Repository name
             state: Issue state
             per_page: Results per page
-            
+
         Returns:
             List of issues
         """
@@ -190,8 +190,35 @@ class GitHubAPI:
             "state": state,
             "per_page": per_page,
         }
-        
+
         return self._request("GET", f"/repos/{owner}/{repo}/issues", params=params)
+
+    def create_issue(
+        self,
+        owner: str,
+        repo: str,
+        title: str,
+        body: str = "",
+        labels: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Create an issue
+
+        Args:
+            owner: Repository owner
+            repo: Repository name
+            title: Issue title
+            body: Issue description
+            labels: Optional label names
+
+        Returns:
+            Created issue data
+        """
+        data: Dict[str, Any] = {"title": title, "body": body}
+        if labels:
+            data["labels"] = list(labels)
+
+        return self._request("POST", f"/repos/{owner}/{repo}/issues", json=data)
     
     def get_file_contents(
         self,
@@ -412,6 +439,131 @@ async def list_pull_requests(
         repo=repo,
         state=state,
         per_page=min(limit, 100),
+    )
+
+
+@tool(
+    name="list_issues",
+    description="List issues (pull requests excluded) for a repository",
+    category=ToolCategory.GITHUB,
+    examples=[
+        {
+            "input": {"owner": "ethereum", "repo": "solidity", "state": "open"},
+            "output": "List of issues"
+        }
+    ]
+)
+async def list_issues(
+    owner: str,
+    repo: str,
+    state: str = "open",
+    limit: int = 100,
+    token: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """
+    List issues for a repository
+
+    Args:
+        owner: Repository owner
+        repo: Repository name
+        state: Issue state (open, closed, all)
+        limit: Maximum number of results
+        token: GitHub token
+
+    Returns:
+        List of issues
+    """
+    api = GitHubAPI(token)
+    items = api.get_issues(
+        owner=owner,
+        repo=repo,
+        state=state,
+        per_page=min(limit, 100),
+    )
+    if not isinstance(items, list):
+        return []
+    # GitHub 的 issues 端点会混入 PR，按 issue 语义过滤掉。
+    return [item for item in items if not isinstance(item, dict) or "pull_request" not in item]
+
+
+@tool(
+    name="get_issue",
+    description="Get a single issue with its body and labels",
+    category=ToolCategory.GITHUB,
+    examples=[
+        {
+            "input": {"owner": "ethereum", "repo": "solidity", "issue_number": 42},
+            "output": "Issue details"
+        }
+    ]
+)
+async def get_issue(
+    owner: str,
+    repo: str,
+    issue_number: int,
+    token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Get one issue
+
+    Args:
+        owner: Repository owner
+        repo: Repository name
+        issue_number: Issue number
+        token: GitHub token
+
+    Returns:
+        Issue data
+    """
+    api = GitHubAPI(token)
+    return api._request("GET", f"/repos/{owner}/{repo}/issues/{issue_number}")
+
+
+@tool(
+    name="create_issue",
+    description="Create an issue with an AI-written description",
+    category=ToolCategory.GITHUB,
+    examples=[
+        {
+            "input": {
+                "owner": "ethereum",
+                "repo": "solidity",
+                "title": "Broken anchor in docs/index.md",
+                "body": "The link to `docs/getting-started.md#install` no longer resolves.",
+            },
+            "output": "Created issue data"
+        }
+    ]
+)
+async def create_issue(
+    owner: str,
+    repo: str,
+    title: str,
+    body: str = "",
+    labels: Optional[List[str]] = None,
+    token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Create an issue
+
+    Args:
+        owner: Repository owner
+        repo: Repository name
+        title: Issue title
+        body: Issue description
+        labels: Optional label names
+        token: GitHub token
+
+    Returns:
+        Created issue data
+    """
+    api = GitHubAPI(token)
+    return api.create_issue(
+        owner=owner,
+        repo=repo,
+        title=title,
+        body=body,
+        labels=labels,
     )
 
 

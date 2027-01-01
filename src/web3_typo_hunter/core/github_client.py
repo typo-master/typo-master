@@ -468,6 +468,37 @@ class GitHubClient:
             "response": result,
         }
 
+    def create_issue(
+        self,
+        owner: str,
+        repo: str,
+        title: str,
+        body: str = "",
+        labels: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """在本仓创建一个 issue，返回 ``success`` / ``message`` 与原始响应。
+
+        与 ``create_pull_request`` 保持同一套返回语义：成功时带 ``html_url`` /
+        ``number``，失败时 ``message`` 直接来自 GitHub（不吞、不改写），调用方
+        可以原样展示给用户作为可读失败原因。
+        """
+        url = f"{GITHUB_API_BASE_URL}/repos/{owner}/{repo}/issues"
+        data: Dict[str, Any] = {"title": title, "body": body}
+        if labels:
+            data["labels"] = list(labels)
+        result = self._make_request("POST", url, json=data)
+
+        if isinstance(result, dict) and result.get("html_url"):
+            return {"success": True, **result}
+
+        msg = result.get("message", "") if isinstance(result, dict) else ""
+        status = result.get("status_code") if isinstance(result, dict) else None
+        if not msg:
+            msg = "创建 issue 失败"
+        if status:
+            msg = f"{msg} (HTTP {status})"
+        return {"success": False, "message": msg, "response": result}
+
     def _get_default_branch(self, owner: str, repo: str) -> str:
         info = self.get_repository(owner, repo)
         if isinstance(info, dict) and info.get("default_branch"):

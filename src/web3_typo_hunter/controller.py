@@ -31,7 +31,12 @@ class Web3TypoHunterController:
         self.repo_manager = RepoManager()
         self.typo_scanner = TypoScanner()
         self.typo_fixer = TypoFixer()
-        self.pr_creator = PRCreator(github_token)
+        # PR 文案必须现场写：注入按环境变量/config.yml 解析出的默认 LLM，
+        # 拿不到时 PRCreator 会用改动现场的证据兜底，而不是套固定模板。
+        from src.agent_framework.llm_defaults import load_default_llm
+
+        self.llm_client = load_default_llm()
+        self.pr_creator = PRCreator(github_token, llm_client=self.llm_client)
         self.report_generator = ReportGenerator()
     
     def find_potential_projects(self, days: int = None, min_stars: int = None, 

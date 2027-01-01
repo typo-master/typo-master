@@ -165,6 +165,157 @@ _BAD_COPY_MARKERS = (
     "🤖", "as an ai", "祝项目越来越好", "感谢项目", "thanks for the project",
 )
 
+# ---------------------------------------------------------------------- #
+# 模板相似度：换词但骨架不变，也是模板
+# ---------------------------------------------------------------------- #
+#
+# 关键词黑名单只能抓「祝项目越来越好」这类固定句；把每个词换一个同义词、
+# 句式不变，仍然一眼是批量生成的东西，维护者照样关掉。这里用**归一化后的
+# n-gram 重叠率**（Dice 系数）对比「已知模板池」，抓的是骨架重复：
+# - 中文按 3-gram（字），因为中文没有空格分词，字级 3-gram 足够表达句式；
+# - 英文/混排按 2-gram（词），词级 bigram 对「换动词、换致谢」不敏感。
+#
+# 校准（2027-01-02，见 docs/design/2027-01-02-ai-written-pr-issue-copy.md）：
+#   与旧模板同结构换词 0.43~0.53（必须挡）；真实按现场写的正文 0.00~0.12（不能误杀）。
+# 阈值取 0.30，离两侧都留足余量。
+TEMPLATE_SIMILARITY_THRESHOLD = 0.30
+#: 低于这个长度的正文不做相似度判定（一两条改动清单天然和什么都像）。
+TEMPLATE_SIMILARITY_MIN_CHARS = 40
+#: 「同一仓库里又发一份几乎逐字相同的说明」的阈值。比模板池高得多：
+#: 这里只抓真正的复制品，换了说法的正文不会被误伤。
+REPEAT_BODY_SIMILARITY_THRESHOLD = 0.75
+
+#: 已知模板池。旧产品的固定正文（2026-10 goto 2027-01 实际提交过的形态）：
+#: 只要有新文案和它骨架重合，就没必要等维护者来告诉我们「又发了一样的东西」。
+_TEMPLATE_POOL = (
+    """## 修复拼写错误
+
+这个PR修复了文档和代码注释中的一些拼写错误，提高了代码的可读性。
+
+### 修复内容
+
+- `docs/API.md`
+- `README.md`
+
+没有功能上的改动，只是文本修正。
+
+祝项目越来越好！""",
+    """## 修复拼写错误
+
+修复了文档和代码注释中的拼写错误，提高了代码的可读性。
+
+### 修改文件
+
+- `docs/API.md`
+- `README.md`
+
+没有功能上的改动，只是文本修正。
+
+感谢项目！""",
+    """## Fix typos
+
+This PR fixes some spelling mistakes in documentation and code comments to improve readability.
+
+### Changed files
+
+- `docs/API.md`
+- `README.md`
+
+No functional changes, only text corrections.""",
+)
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_COPY_STRIP_RE = re.compile(r"[`*_>#\[\]()\-|:;,.!?\"'~=+/\\]+")
+
+
+def _copy_shingles(text: str, *, n: int = 3) -> set:
+    """把正文归一化成可比较的 n-gram 集合。
+
+    中文正文（含中英混排但以中文为主）走字符 3-gram；纯英文走词 2-gram。
+    标点、Markdown 标记、大小写全部抹平，只比较「说法」本身。
+    """
+    if not isinstance(text, str) or not text.strip():
+        return set()
+    lowered = text.lower()
+    cleaned = _COPY_STRIP_RE.sub(" ", lowered)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        return set()
+    if _CJK_RE.search(cleaned):
+        compact = cleaned.replace(" ", "")
+        return {compact[i:i + n] for i in range(len(compact) - n + 1)}
+    words = cleaned.split()
+    if len(words) < 2:
+        return {words[0]} if words else set()
+    return {"_".join(words[i:i + 2]) for i in range(len(words) - 1)}
+
+
+def copy_similarity(left: str, right: str) -> float:
+    """两份正文的说法重合度（Dice 系数，0.0~1.0）。
+
+    用 Dice 而不是 Jaccard：短正文加到长正文里会被分母稀释，而我们要的正是
+    「新正文是不是同一骨架的又一个副本」。0 表示毫无共同说法，1 表示逐字同义。
+    """
+    a = _copy_shingles(left)
+    b = _copy_shingles(right)
+    if not a or not b:
+        return 0.0
+    return round(2 * len(a & b) / (len(a) + len(b)), 4)
+
+
+def template_similarity(
+    body: str,
+    *,
+    samples: Optional[List[str]] = None,
+    threshold: float = TEMPLATE_SIMILARITY_THRESHOLD,
+) -> Optional[Dict[str, Any]]:
+    """正文与「已知模板池」的最大相似度；超过阈值时返回对照信息。
+
+    返回 ``None`` 表示不构成模板；否则返回 ``{similarity, threshold, sample}``，
+    ``sample`` 是与之最像的那份正文的开头片段，便于人复核「到底像在哪」。
+    """
+    if not isinstance(body, str) or len(body.strip()) < TEMPLATE_SIMILARITY_MIN_CHARS:
+        return None
+    candidates: List[str] = list(_TEMPLATE_POOL)
+    if samples:
+        candidates.extend(s for s in samples if isinstance(s, str) and s.strip())
+    return _best_copy_match(body, candidates, threshold=threshold)
+
+
+def repeat_of_past_body(
+    body: str,
+    past_bodies: List[str],
+    *,
+    threshold: float = REPEAT_BODY_SIMILARITY_THRESHOLD,
+) -> Optional[Dict[str, Any]]:
+    """这条正文是不是本仓上一条正文的「换个数字再说一遍」。
+
+    和模板池分开判、阈值也高得多（0.75）：模板池比的是「骨架是不是旧模板」，
+    这里比的是「同一仓库里我们是不是又发了一份几乎逐字相同的说明」。
+    同一个仓、真的换了说法的正文相似度通常远低于这个线，不会被误杀。
+    """
+    if not isinstance(body, str) or not past_bodies:
+        return None
+    return _best_copy_match(body, list(past_bodies), threshold=threshold)
+
+
+def _best_copy_match(
+    body: str, candidates: List[str], *, threshold: float
+) -> Optional[Dict[str, Any]]:
+    if not isinstance(body, str) or len(body.strip()) < TEMPLATE_SIMILARITY_MIN_CHARS:
+        return None
+    best: Optional[Dict[str, Any]] = None
+    for sample in candidates:
+        if not isinstance(sample, str) or not sample.strip():
+            continue
+        score = copy_similarity(body, sample)
+        if best is None or score > best["similarity"]:
+            snippet = re.sub(r"\s+", " ", sample).strip()[:160]
+            best = {"similarity": score, "threshold": threshold, "sample": snippet}
+    if best is None or best["similarity"] < threshold:
+        return None
+    return best
+
 # 不该被“拼写修复”触碰的目标：标识符、URL、版本号、配置键。
 # 只把“像代码符号”的行当成危险目标：含下划线的多词标识符或函数调用。
 _CODE_SYMBOL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{2,}[A-Za-z0-9_]*\(?$")
@@ -504,6 +655,35 @@ def check_candidate(
         if marker in haystack:
             reasons.append(f"PR copy contains a template/AI marker: {marker!r}")
 
+    # 5. 文案骨架像模板（换词也挡）：与已知模板池比骨架，阈值 0.30 落在
+    #    「同结构换词 0.43+」与「现场文案 0.12-」之间。
+    similarity = template_similarity(body)
+    if similarity:
+        reasons.append(
+            "PR copy repeats the template wording "
+            f"(similarity {similarity['similarity']:.2f} >= {similarity['threshold']:.2f})"
+        )
+        metrics["template_similarity"] = similarity["similarity"]
+        metrics["template_similarity_sample"] = similarity["sample"]
+    elif body:
+        metrics["template_similarity"] = 0.0
+
+    # 6. 同一仓库里又发一份几乎逐字相同的说明：与上次正文比，阈值 0.75。
+    past_bodies = _repo_past_bodies(repo)
+    if body:
+        # 无论过没过线都留一个数值：复盘时要能看出「差一点就被挡」还是「毫无关系」。
+        metrics["repeat_body_similarity"] = max(
+            (copy_similarity(body, sample) for sample in past_bodies), default=0.0
+        )
+    repeat = repeat_of_past_body(body, past_bodies)
+    if repeat:
+        reasons.append(
+            "PR copy repeats this repository's previous pull request almost verbatim "
+            f"(similarity {repeat['similarity']:.2f} >= {repeat['threshold']:.2f})"
+        )
+        metrics["repeat_body_similarity"] = repeat["similarity"]
+        metrics["repeat_body_sample"] = repeat["sample"]
+
     code = _primary_code(reasons, kind)
     if gate_code:
         # 仓库级拦截优先：先别碰这个仓库，再看改动本身的问题。
@@ -512,6 +692,23 @@ def check_candidate(
     # 过闸与被挡都记：这是「过闸候选率」的分子与分母，也是判断闸门收放是否误杀的唯一凭据。
     _record_gate_outcome(verdict)
     return verdict
+
+
+def _repo_past_bodies(repo: str, *, limit: int = 5) -> List[str]:
+    """本仓过去提交过的 PR 正文（最近的在前），用作「是否又一次套模板」的对照。
+
+    纯英文的仓库按模板池就能挡住；真正的复发往往是「同一个仓，上次也是这套说法」，
+    而那种表述可能不在模板池里。读不到账本时返回空列表（判定退化，不阻断提交）。
+    """
+    if not isinstance(repo, str) or "/" not in repo:
+        return []
+    try:
+        from . import pr_memory
+
+        bodies = pr_memory.repo_memory(repo).get("past_bodies") or []
+    except Exception:  # pragma: no cover - 账本损坏不应阻断提交路径
+        return []
+    return [b for b in bodies if isinstance(b, str)][:limit]
 
 
 def _primary_code(reasons: List[str], kind: str) -> str:
@@ -525,6 +722,8 @@ def _primary_code(reasons: List[str], kind: str) -> str:
     if "stars" in joined:
         return LOW_VALUE_REPO
     if "template/AI marker" in joined:
+        return TEMPLATED_COPY
+    if "template wording" in joined or "almost verbatim" in joined:
         return TEMPLATED_COPY
     if "review budget" in joined:
         return TOO_SMALL
@@ -555,11 +754,17 @@ def check_file_diff(before: str, after: str) -> Dict[str, Any]:
 
 
 def check_copy_template(title: str, body: str) -> Optional[str]:
-    """文案里是否夹带模板/AI 痕迹；有则返回命中的标记。"""
+    """文案里是否夹带模板/AI 痕迹；有则返回命中的标记。
+
+    关键词命中返回标记本身；没有关键词但与已知模板**骨架**高度重合时返回
+    ``"template wording"``（调用方拿它做统一文案，不需要知道具体阈值）。
+    """
     haystack = f"{title}\n{body}".lower()
     for marker in _BAD_COPY_MARKERS:
         if marker in haystack:
             return marker
+    if template_similarity(body):
+        return "template wording"
     return None
 
 
@@ -568,6 +773,12 @@ __all__ = [
     "check_candidate",
     "check_file_diff",
     "check_copy_template",
+    "copy_similarity",
+    "template_similarity",
+    "repeat_of_past_body",
+    "TEMPLATE_SIMILARITY_THRESHOLD",
+    "REPEAT_BODY_SIMILARITY_THRESHOLD",
+    "TEMPLATE_SIMILARITY_MIN_CHARS",
     "value_score",
     "meets_bundle_threshold",
     "rank_typo_candidates",

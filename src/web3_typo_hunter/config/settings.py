@@ -10,14 +10,24 @@ from typing import List, Dict, Any
 # 项目基础路径
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# 项目根目录
-PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# 项目根目录：config/ -> web3_typo_hunter/ -> src/ -> <repo root>
+PROJECT_ROOT = os.path.dirname(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+)
 
-# 结果存储路径
-RESULTS_DIR = os.path.join(PROJECT_ROOT, "results")
+# 存储根：默认在项目根下；部署时（只读系统根的 systemd/容器）用环境变量
+# 指到一个服务用户可写的目录。
+DATA_ROOT = os.getenv("TYPOMASTER_DATA_DIR") or os.path.join(PROJECT_ROOT, "data")
+
+# 结果存储路径。默认 <repo>/results；部署（只读系统根）用
+# TYPOMASTER_RESULTS_DIR 指到可写位置。
+RESULTS_DIR = (
+    os.getenv("TYPOMASTER_RESULTS_DIR")
+    or os.path.join(PROJECT_ROOT, "results")
+)
 
 # 仓库存储路径
-REPOS_DIR = os.path.join(PROJECT_ROOT, "data/repos")
+REPOS_DIR = os.getenv("TYPOMASTER_REPOS_DIR") or os.path.join(DATA_ROOT, "repos")
 
 # GitHub API 设置
 GITHUB_API_BASE_URL = "https://api.github.com"
@@ -56,20 +66,12 @@ DEFAULT_SEARCH_PARAMS = {
     "limit": 50
 }
 
-# PR模板
-PR_TEMPLATE = """
-## 修复拼写错误
+# 确保目录存在。部署里系统根常是只读的（systemd ProtectSystem=strict），
+# 这些目录应由部署预建；建不出来时只告警，不要让整个包在 import 阶段崩掉。
+for _dir in (RESULTS_DIR, REPOS_DIR):
+    try:
+        os.makedirs(_dir, exist_ok=True)
+    except OSError as _exc:
+        import warnings as _w
 
-这个PR修复了文档和代码注释中的一些拼写错误，提高了代码的可读性。
-
-### 修复内容
-{fixed_files}
-
-没有功能上的改动，只是文本修正。
-
-祝项目越来越好！
-"""
-
-# 确保目录存在
-os.makedirs(RESULTS_DIR, exist_ok=True)
-os.makedirs(REPOS_DIR, exist_ok=True) 
+        _w.warn(f"数据目录不可写，请由部署预建: {_dir} ({_exc})", RuntimeWarning)

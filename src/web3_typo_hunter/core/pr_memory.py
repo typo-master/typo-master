@@ -106,6 +106,9 @@ class PRMemoryEntry:
     reason: Optional[str] = None
     comments: int = 0
     title: Optional[str] = None
+    #: PR 正文（截断保存）。存它只有一个用途：让闸门能判断「这条新文案是不是
+    #: 上一份模板的又一个副本」，以及给 PRContentWriter 提供本仓真实语气样本。
+    body: Optional[str] = None
 
     def as_dict(self) -> Dict[str, Any]:
         return {
@@ -122,6 +125,7 @@ class PRMemoryEntry:
             "reason": _scrub(self.reason),
             "comments": self.comments,
             "title": _scrub(self.title),
+            "body": _scrub(_cap_body(self.body)),
         }
 
 
@@ -129,6 +133,19 @@ def _scrub(value: Optional[str]) -> Optional[str]:
     if not isinstance(value, str):
         return value
     return _SECRET.sub("[redacted]", value)
+
+
+#: 正文落账本时的上限。完整 PR 正文偶尔上万字，没必要把账本撑大：
+#: 闸门比相似度只需要骨架，风格样本也只用开头几段。
+_MAX_BODY_CHARS = 4000
+
+
+def _cap_body(body: Optional[str]) -> Optional[str]:
+    if not isinstance(body, str):
+        return body
+    if len(body) <= _MAX_BODY_CHARS:
+        return body
+    return body[:_MAX_BODY_CHARS] + "…"
 
 
 def _read_jsonl(path: Path) -> List[Dict[str, Any]]:
@@ -172,6 +189,7 @@ def remember_pr(
     content_source: Optional[str] = None,
     files_changed: int = 0,
     title: Optional[str] = None,
+    body: Optional[str] = None,
 ) -> None:
     """记录一次成功创建的 PR（用于冷却与文案质量统计）。"""
     if not isinstance(repo, str) or "/" not in repo:
@@ -187,6 +205,7 @@ def remember_pr(
         content_source=content_source,
         files_changed=files_changed,
         title=title,
+        body=body,
     )
     _append(memory_path(), entry.as_dict())
 
@@ -355,6 +374,7 @@ def repo_memory(repo: str) -> Dict[str, Any]:
         "entries": 0,
         "merged_titles": [],
         "rejected_titles": [],
+        "past_bodies": [],
         "pending": 0,
     }
     if not isinstance(repo, str) or "/" not in repo:
@@ -383,6 +403,9 @@ def repo_memory(repo: str) -> Dict[str, Any]:
                 result["template_drafts"] += 1
             elif source == "llm":
                 result["llm_drafts"] += 1
+            past_body = _scrub(row.get("body"))
+            if past_body:
+                result["past_bodies"].append(past_body)
             when = _parse_time(row.get("recorded_at"))
             if when and (last_pr_at is None or when > last_pr_at):
                 last_pr_at = when

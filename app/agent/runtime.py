@@ -875,6 +875,7 @@ class TypeAgentRuntime:
             "web3_contribute_and_pr",
             "web3_translate_pr",
             "web3_find_issues",
+            "web3_create_issue",
             "web3_batch_farm",
             "web3_autopilot",
             "repo_memory_block",
@@ -900,6 +901,12 @@ class TypeAgentRuntime:
                     arguments["llm_config"] = normalized_params["llm_config"]
                 return await self.plan_github_goal(
                     **arguments,
+                )
+            if normalized_name == "open_create_issue":
+                # 这是「创建 issue」，不是「提 PR」：改走同一套 issue 文案入口，
+                # 参数名与 web3_create_issue 保持一致（owner/repo/problem）。
+                return await self._execute_web3_skill(
+                    "web3_create_issue", dict(normalized_params)
                 )
             if normalized_name in workflow_skills:
                 return await self._execute_workflow_skill(normalized_name, normalized_params)
@@ -1200,7 +1207,7 @@ class TypeAgentRuntime:
                 "error": "owner/repo are required. You can pass {\"owner\":\"...\",\"repo\":\"...\"} or {\"repository\":\"owner/repo\"}.",
             }
 
-        create_pr = skill_name in {"create_pr", "open_create_issue"} or bool(params.get("create_pr", False))
+        create_pr = skill_name == "create_pr" or bool(params.get("create_pr", False))
         workflow_result = await self.run_workflow(
             WorkflowRunRequest(
                 workflow="single_project",
@@ -1224,6 +1231,7 @@ class TypeAgentRuntime:
         """Execute Web3 蹭 PR skills, all backed by the shared core 底座."""
         from src.web3_typo_hunter.core import ContributionOrchestrator, GitHubClient
         from src.web3_typo_hunter.core.github_client import resolve_github_token
+        from src.web3_typo_hunter.core.pr_writer import IssueContentWriter
 
         if skill_name == "web3_autopilot":
             # 优先用调用方（已登录用户）传入的 token，其次才回退到本机配置。
@@ -1270,6 +1278,7 @@ class TypeAgentRuntime:
                 stars=params.get("stars"),
                 title=str(params.get("title", "")),
                 body=str(params.get("body", "")),
+                repo_gate=True,
             )
             return {"success": True, "mode": "web3_skill", "result": verdict.as_dict()}
 
@@ -1425,6 +1434,85 @@ class TypeAgentRuntime:
                     "mode": "web3_skill",
                     "message": f"Found {len(issues)} contribution-friendly issues in {owner}/{repo}",
                     "result": {"owner": owner, "repo": repo, "issues": issues, "total": len(issues)},
+                }
+
+            if skill_name == "web3_create_issue":
+                owner, repo = self._extract_owner_repo(params)
+                if not owner or not repo:
+                    return {"success": False, "mode": "web3_skill", "error": "owner and repo are required"}
+                problem = str(params.get("problem") or "").strip()
+                if not problem:
+                    return {
+                        "success": False,
+                        "mode": "web3_skill",
+                        "code": "missing_problem",
+                        "error": "problem is required: describe what is wrong in the repository so the issue can be written for it",
+                    }
+                # issue 也是对外动作：拉黑与拒绝静默期对 PR 和 issue 一视同仁。
+                from src.web3_typo_hunter.core.pr_memory import should_skip_repo
+
+                skip_reason = should_skip_repo(f"{owner}/{repo}", create_pr=True)
+                if skip_reason:
+                    return {
+                        "success": False,
+                        "mode": "web3_skill",
+                        "code": "repo_skipped",
+                        "error": f"{owner}/{repo} is skipped: {skip_reason}",
+                    }
+                labels = params.get("labels")
+                files = params.get("files")
+                if isinstance(files, str):
+                    files = [files]
+                writer = IssueContentWriter(client, self._llm_client_for_this_request())
+                content = await asyncio.get_event_loop().run_in_executor(
+                    None,
+                    lambda: writer.generate(
+                        owner=owner,
+                        repo=repo,
+                        problem=problem,
+                        evidence=params.get("evidence"),
+                        files=files,
+                        title_hint=params.get("title_hint") or params.get("title"),
+                        labels=labels,
+                    ),
+                )
+                created = await asyncio.get_event_loop().run_in_executor(
+                    None,
+                    lambda: client.create_issue(
+                        owner, repo, title=content.title, body=content.body, labels=labels
+                    ),
+                )
+                steps = ["generate_issue_copy", "create_issue"]
+                if not created.get("success"):
+                    return {
+                        "success": False,
+                        "mode": "web3_skill",
+                        "error": f"Failed to create issue: {created.get('message') or 'unknown error'}",
+                        "result": {
+                            "owner": owner,
+                            "repo": repo,
+                            "title": content.title,
+                            "body": content.body,
+                            "language": content.language,
+                            "generated_by": content.generated_by,
+                            "steps_executed": steps,
+                        },
+                    }
+                return {
+                    "success": True,
+                    "mode": "web3_skill",
+                    "message": f"Issue #{created.get('number')} filed in {owner}/{repo}",
+                    "result": {
+                        "owner": owner,
+                        "repo": repo,
+                        "issue_number": created.get("number"),
+                        "issue_url": created.get("html_url"),
+                        "title": content.title,
+                        "body": content.body,
+                        "language": content.language,
+                        "generated_by": content.generated_by,
+                        "steps_executed": steps,
+                    },
                 }
 
             if skill_name == "web3_batch_farm":

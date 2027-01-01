@@ -9,6 +9,7 @@
 - [PR 记忆回填 2027-01-01](design/2027-01-01-pr-memory-backfill.md) — 旧账本/日志里的历史 PR 补进记忆，修复「没进账本就永远查不到合并结果」的缺口；`backfill_from_history` 幂等、autopilot 每轮先回填、`backfill-prs` CLI
 - [候选排序接入仓级战绩 2027-01-02](design/2027-01-02-repo-history-in-ranking.md) — `history_factor`：被合并过的仓 +10%（封顶 1.30）、只被拒过的仓 ×0.60；编排层选仓改用 `rank_score`；干跑被拒仓 1→4 名
 - [可贡献仓库的发现与授权范围打通 2027-01-02](design/2027-01-02-contribution-scope-widening.md) — 授权判据从「owner 名匹配」（只覆盖 7% 可写仓）换成真实 push 权限、发现侧改为先扫自己写得动的仓；五步判定优先级、清单分页漂移只放行不拒绝、离线开关与 CLI `contributable-repos`
+- [PR / issue 文案由 AI 现场编写 2027-01-02](design/2027-01-02-ai-written-pr-issue-copy.md) — 固定模板物理下线（PR_TEMPLATE 及其零调用方法删除、pr_creator 改走 PRContentWriter）、兜底按改动现场取证并按仓库轮换措辞、闸门加骨架相似度（模板池 0.30 / 本仓复发 0.75，附校准数字与误杀教训）、issue 文案入口落地（IssueContentWriter 同源语言判断 + 泛化开头拦截 + create_issue 真路径，open_create_issue 不再误跑提 PR workflow）、离线干跑对照（6 条候选旧模板原样与去致谢均 0/6 过闸、现场文案 6/6 过闸且相似度 ≤0.14，脚本在 `src/scripts/dry_run_copy_compare.py`）
 
 （其余设计类文档仍留在根目录，如 `SANDBOX_RUNTIME_DESIGN.md`、`PRD.md`）
 
