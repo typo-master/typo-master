@@ -29,6 +29,10 @@ TEMPLATED_COPY = "templated_copy"
 RECENTLY_REJECTED = "recently_rejected"
 TOO_MANY_PENDING = "too_many_pending"
 FOREIGN_REPO = "foreign_repo"  # 别人名下的仓库且未显式 opt-in（2027-01-01 起默认拒绝）
+# 「明确不可碰」的两种：用户自己屏蔽（blocklist），维护者拉黑/要求停止（pr_memory）。
+# 单独成码是为了让人一眼看出该去找谁，而不是笼统地以为「这库我们没登记」。
+BLOCKED_BY_USER = "blocked_by_user"
+BLOCKED_BY_MAINTAINER = "blocked_by_maintainer"
 
 # 默认阈值（可从 config.yml 的 pr 段覆盖）。
 DEFAULT_MIN_TYPOS_FOR_PR = 3
@@ -222,6 +226,10 @@ def _repo_gate_reason(repo: str) -> Optional[tuple]:
         return None
     if "awaiting review" in reason:
         return TOO_MANY_PENDING, reason
+    # 只有「永久拉黑 / 被要求停止」才是 BLOCKED_BY_MAINTAINER；被关过一次仍在
+    # 30 天静默期的仍是 RECENTLY_REJECTED —— 前者是对方明确表态，后者只是冷却。
+    if "blacklisted" in reason:
+        return BLOCKED_BY_MAINTAINER, reason
     return RECENTLY_REJECTED, reason
 
 
@@ -240,6 +248,10 @@ def _scope_gate_reason(repo: str, *, login: Optional[str] = None) -> Optional[tu
         return FOREIGN_REPO, f"无法判定是否允许向该仓库提交：{exc}"
     if decision.allowed:
         return None
+    # 用户级屏蔽有自己的一句话（「我自己屏蔽了这个仓」），不要压成 foreign_repo：
+    # 两种拒绝的处置动作完全不同 —— 一个去改黑名单，一个去登记 opt-in。
+    if decision.code == contribution_scope.BLOCKED_BY_USER:
+        return BLOCKED_BY_USER, decision.reason
     return FOREIGN_REPO, decision.reason
 
 
@@ -409,6 +421,8 @@ __all__ = [
     "RECENTLY_REJECTED",
     "TOO_MANY_PENDING",
     "FOREIGN_REPO",
+    "BLOCKED_BY_USER",
+    "BLOCKED_BY_MAINTAINER",
     "DEFAULT_MIN_TYPOS_FOR_PR",
     "DEFAULT_MIN_STARS_FOR_PR",
     "DEFAULT_MAX_CHANGED_LINES",

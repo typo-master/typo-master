@@ -5,6 +5,7 @@ Product-facing API for conversation, capabilities, and agent workflow control.
 """
 
 import asyncio
+import re
 import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Literal, Optional
@@ -87,6 +88,7 @@ class ChatMessageResponse(BaseModel):
     warning: Optional[str] = None
     action_result: Optional[Dict[str, Any]] = None
     model: Optional[str] = None
+    contributable: Optional[Dict[str, Any]] = None
 
 
 class RunWorkflowRequest(BaseModel):
@@ -102,6 +104,9 @@ class RunWorkflowRequest(BaseModel):
     work_item_number: Optional[int] = Field(default=None, ge=1)
     action: Literal["analyze", "fix", "create_pr"] = "analyze"
     llm_config: Optional[Dict[str, Any]] = None
+    # 可选：让这次工作流顺手回报「本账号碰不碰得了这些仓」。不传就不多算，
+    # 只回报请求里点了名的 owner/repo 与显式 scope_repos。
+    scope_repos: Optional[List[str]] = Field(default=None, max_length=50)
 
 
 class GoalPlanRequest(BaseModel):
@@ -144,6 +149,9 @@ class WorkflowTaskResponse(BaseModel):
     # 历史行为 None —— 不知道就不猜。
     user_id: Optional[str] = None
     kind: Optional[str] = None
+    # 「本账号碰不碰得了这些仓」。只在会话/工作流点名了仓库时给出；没点名就是
+    # None（不猜、不扫整个账号的仓库列表）。
+    contributable: Optional[Dict[str, Any]] = None
 
 
 # Skills an anonymous caller may still execute: introspection only, no repo
@@ -1204,6 +1212,9 @@ async def send_message(
     except ConversationNotFoundError:
         raise HTTPException(status_code=404, detail="conversation not found")
 
+    # 这条消息点名了哪些仓库？只看用户原话与 agent 的回覆，用来回答
+    # 「我碰不碰得了这些仓」——没点名就不算，避免凭空扫一遍账号。
+    mentioned = _mentioned_repos(f"{request.message}\n{reply_text}")
     return ChatMessageResponse(
         success=True,
         mode=runtime_result.get("mode", "fallback"),
@@ -1212,6 +1223,7 @@ async def send_message(
         warning=runtime_result.get("warning"),
         action_result=runtime_result.get("action_result"),
         model=runtime_result.get("model"),
+        contributable=_contributable_table(current_user, mentioned),
     )
 
 
@@ -1260,6 +1272,10 @@ async def run_workflow(
     # The response carries it too, so a caller that never polls still sees it.
     task_user_id = current_user["user_id"]
     task_kind = _workflow_kind(request.workflow, request.create_pr)
+    scope_repos = list(request.scope_repos or [])
+    if request.owner and request.repo:
+        scope_repos.insert(0, f"{request.owner}/{request.repo}")
+    contributable = _contributable_table(current_user, scope_repos)
     async with _task_lock:
         await asyncio.to_thread(
             _storage.create_workflow_task,
@@ -1283,6 +1299,7 @@ async def run_workflow(
         error=None,
         user_id=task_user_id,
         kind=task_kind,
+        contributable=contributable,
     )
 
 
@@ -1492,6 +1509,116 @@ async def _execute_workflow_task(task_id: str, request: RunWorkflowRequest) -> N
             {"success": False, "error": str(exc)},
             str(exc),
         )
+
+
+#: 消息里出现的 ``owner/repo``。GitHub 的 owner/name 只由字母数字与 ``-._`` 组成，
+#: 所以用严格边界匹配；文件扩展名与裸路径由下面的排除规则挡掉。
+_REPO_MENTION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
+
+#: 带 scheme 的 URL 整段先抹掉，免得好端端的链接被拆成 `github.com/owner`。
+_URL_TOKEN_RE = re.compile(r"(?:https?|ssh|git)://[^\s，。、;；\"']+", re.IGNORECASE)
+
+#: 看起来像文件名而不是仓库名的后缀（bar/foo.py 是路径，bar/foo 才是仓库）。
+_FILE_SUFFIXES = frozenset({
+    "md", "txt", "py", "js", "ts", "tsx", "jsx", "json", "yml", "yaml", "toml",
+    "ini", "cfg", "css", "html", "htm", "sh", "go", "rs", "java", "kt", "rb",
+    "php", "png", "jpg", "jpeg", "svg", "gif", "lock", "xml", "vue", "sql",
+})
+
+
+def _mentioned_repos(text: str, limit: int = 10) -> List[str]:
+    """从一段自然语言里抽出被点名的仓库（去重、保序、限量）。
+
+    这是**启发式**：只用来决定「要不要把碰不碰得了的判定带回去」。误报的代价是
+    多一条 ``not_opted_in`` 条目，本身不会允许任何提交。
+    """
+    if not isinstance(text, str) or not text:
+        return []
+    # 链接是链接，不是仓库名：`https://github.com/a/b` 的 host 段不该被当 owner。
+    text = _URL_TOKEN_RE.sub(" ", text)
+    found: List[str] = []
+    for match in _REPO_MENTION_RE.finditer(text):
+        candidate = match.group(0).strip(".-")
+        if not candidate or candidate.count("/") != 1:
+            continue
+        owner, name = candidate.split("/", 1)
+        name = name.split("@", 1)[0]
+        for suffix in (".git", ".wiki"):
+            if name.endswith(suffix):
+                name = name[:-len(suffix)]
+        if not name or name.startswith(".") or name.rsplit(".", 1)[-1].lower() in _FILE_SUFFIXES:
+            continue
+        candidate = f"{owner}/{name}"
+        if candidate.lower() in found:
+            continue
+        found.append(candidate)
+        if len(found) >= limit:
+            break
+    return found
+
+
+def _contributable_table(
+    current_user: Optional[Dict[str, Any]],
+    repos: Optional[List[str]],
+) -> Optional[Dict[str, Any]]:
+    """本账号对点名的仓库「碰不碰得了」，附带开关全景。
+
+    审计 2027-01-01 的教训是选错仓比选错词更致命：在此之前，用户和 agent 只能
+    写一次提交代码、撞上闸门，才知道「这个仓我们本来就不该碰」。这里把
+    :func:`contribution_scope.describe` 的结果随响应带回去——判定、理由码、登录名
+    是否解析到、opt-in 名单、config 白名单一次给全。
+    没点名任何仓库时返回 None：不扫整个账号的仓库列表，也不编造结论。
+    """
+    cleaned = []
+    for item in repos or []:
+        if not isinstance(item, str):
+            continue
+        text = item.strip()
+        if text and "/" in text and text not in cleaned:
+            cleaned.append(text)
+    if not cleaned:
+        return None
+    from src.web3_typo_hunter.core import contribution_scope
+
+    # 登录名优先用产品里绑定的 GitHub 账号名（判定不依赖 token，显式传入即可），
+    # 拿不到就让判定自己解析 —— 解析不到就 fail closed，跟闸门同一口径。
+    login = None
+    if current_user:
+        login = _user_github_login(current_user)
+    results = [contribution_scope.describe(repo, login=login) for repo in cleaned]
+    return {
+        "login": results[0]["login"] if results else login,
+        "repos": [
+            # ``repo`` 用调用方写下的原样拼写：前端要能把它回显给用户对账，
+            # 判定用的是归一后的小写（GitHub 不区分大小写），但键不该被改写。
+            # 注意 decision 自己也带 ``repo``，必须放在它之后覆盖，否则又变回小写。
+            {**described["decision"], "repo": repo_text, "switches": {
+                "login": described["login"],
+                "optin": described["optin"],
+                "config_allowlist": described["config_allowlist"],
+                "optin_path": described["optin_path"],
+            }}
+            for repo_text, described in zip(cleaned, results)
+        ],
+        "optin": results[0]["optin"] if results else [],
+        "config_allowlist": results[0]["config_allowlist"] if results else [],
+        "optin_path": results[0]["optin_path"] if results else "",
+    }
+
+
+def _user_github_login(current_user: Dict[str, Any]) -> Optional[str]:
+    """产品用户绑定的 GitHub 登录名（主账号优先）；没有绑定就是 None。"""
+    try:
+        accounts = _storage.list_github_accounts(current_user["user_id"]) or []
+    except Exception:  # pragma: no cover - 账号表读不到时退回令牌解析
+        return None
+    for account in accounts:
+        if account.get("is_primary") and account.get("username"):
+            return str(account["username"])
+    for account in accounts:
+        if account.get("username"):
+            return str(account["username"])
+    return None
 
 
 #: 「工作类型」的取值 —— 与 ``web3_typo_hunter`` 的 kinds 对齐，便于按类型

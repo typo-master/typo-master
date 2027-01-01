@@ -8,6 +8,7 @@ import src.web3_typo_hunter.core.pr_history as pr_history
 from src.web3_typo_hunter.core import pr_memory
 from src.web3_typo_hunter.core import pr_quality
 from src.web3_typo_hunter.core.pr_quality import (
+    BLOCKED_BY_MAINTAINER,
     CLEAN_FILE_BONUS,
     HIGH_VALUE_ALT_STARS,
     LOW_VALUE_REPO,
@@ -141,7 +142,8 @@ def test_repo_gate_blocks_blacklisted_repo():
     pr_memory.remember_rejection("acme/widget", "user is blocked", status="blocked")
     v = _verdict(repo_gate=True)
     assert v.ok is False
-    assert v.code == RECENTLY_REJECTED
+    # 永久拉黑 ≠ 被关一次的冷却期：前者要能让人看出「是维护者明确要求停止」。
+    assert v.code == BLOCKED_BY_MAINTAINER
     assert any("blacklisted" in r for r in v.reasons)
 
 

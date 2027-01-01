@@ -21,6 +21,7 @@ from src.web3_typo_hunter.core.contribution_scope import (
     reset_login_cache,
 )
 from src.web3_typo_hunter.core.pr_quality import (
+    BLOCKED_BY_MAINTAINER,
     FOREIGN_REPO,
     RECENTLY_REJECTED,
     check_candidate,
@@ -169,5 +170,5 @@ def test_rejection_from_maintainer_outranks_foreign_repo_code():
     pr_memory.remember_rejection("acme/widget", "user is blocked", status="blocked")
     verdict = _candidate(repo="acme/widget", contribution_login="cc11001100")
     assert verdict.ok is False
-    assert verdict.code == RECENTLY_REJECTED
+    assert verdict.code == BLOCKED_BY_MAINTAINER
     assert any("blacklisted" in r for r in verdict.reasons)

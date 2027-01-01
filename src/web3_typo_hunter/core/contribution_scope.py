@@ -323,6 +323,44 @@ def check_contributable(
     )
 
 
+def describe(repo: str, *, login: Optional[str] = None, client: Any = None) -> Dict[str, Any]:
+    """一次给出「能不能碰这个仓库」的判定**和**它的开关全景。
+
+    对话/工作流入口需要能回答用户的两个问题：「我这个账号碰得了哪些仓」「为什么
+    碰不了这个仓」。只回一个 allowed 布尔值，agent 只能写一次提交代码、撞上闸门
+    才知道（审计 2027-01-01 的教训是选错仓比选错词更致命）。所以这里把判定、登录
+    名解析状态、opt-in 名单、config 白名单、账本路径一次性交代清楚，并且**不抛
+    异常**：名单读坏了就说读坏了，判定照旧 fail closed。
+    """
+    if login is None:
+        try:
+            login = _login(client)
+        except Exception:  # pragma: no cover - describe 永不抛
+            login = None
+    # 跟判定同一口径（GitHub 登录名不区分大小写），别让调用方拿到 "CC11001100"
+    # 又跟自己的 "cc11001100" 比不相等。
+    login = login.strip().lower() if isinstance(login, str) and login.strip() else None
+    try:
+        decision = check_contributable(repo, login=login)
+    except Exception as exc:  # pragma: no cover - 判定本身异常时如实说
+        decision = ScopeDecision(False, NOT_OPTED_IN, f"无法判定：{exc}", repo=repo)
+    try:
+        optin_rows = _read_jsonl(optin_path())
+    except Exception:  # pragma: no cover
+        optin_rows = []
+    try:
+        allowlist = allowed_external_repos()
+    except Exception:  # pragma: no cover
+        allowlist = []
+    return {
+        "decision": decision.as_dict(),
+        "login": (login or None),
+        "optin": optin_rows,
+        "config_allowlist": allowlist,
+        "optin_path": str(optin_path()),
+    }
+
+
 __all__ = [
     "OWN_REPO",
     "OPTED_IN",
@@ -336,5 +374,6 @@ __all__ = [
     "remove_optin",
     "allowed_external_repos",
     "check_contributable",
+    "describe",
     "reset_login_cache",
 ]
