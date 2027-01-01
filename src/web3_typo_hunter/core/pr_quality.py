@@ -16,9 +16,16 @@ PR Quality Gate — 提交前的最后一道硬校验，专门用来挡住垃圾
 
 from __future__ import annotations
 
+import json
+import logging
+import os
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
 
 # 判定码：调用方与测试都用这些稳定的字符串，不依赖文案。
 TOO_SMALL = "too_small"
@@ -43,6 +50,88 @@ DEFAULT_MAX_CHANGED_LINES = 40
 # 只有 2 个凑够 3 处）。高星（≥500）仓库允许 2 处进入，其余仍按默认阈值拦。
 HIGH_VALUE_ALT_STARS = 500
 HIGH_VALUE_ALT_TYPOS = 2
+
+# 出闸账本（gate_log）：每一次 ``check_candidate`` 都写一行，过闸与被挡都写。
+#
+# 为什么要单独记：产品唯一的核心指标是「合并且有价值的 PR / 提交的 PR」，
+# 而「过闸候选率」的分母是**所有提交尝试**。被闸门挡掉的候选此前一条都不留痕，
+# 于是「挡掉了 12 个垃圾候选」和「根本没找到候选」在汇报里长得一模一样，
+# 也判断不了某次收紧是挡住垃圾还是误杀了好候选。
+_GATE_LOG_HOME = Path(__file__).resolve().parents[3] / "data"
+#: 路径可在测试里用 ``monkeypatch.setattr`` 换掉。
+GATE_LOG_PATH: Path = _GATE_LOG_HOME / "gate_log.jsonl"
+#: 总开关：干跑脚本可临时关掉，默认必须开着。
+GATE_LOG_ENABLED: bool = os.environ.get("TYPOMASTER_GATE_LOG", "1") not in {"0", "off", "false"}
+
+
+def _write_gate_row(row: Dict[str, Any]) -> None:
+    """追加一行出闸记录。任何失败都只进日志，绝不打断提交流程。"""
+    if not GATE_LOG_ENABLED:
+        return
+    try:
+        path = Path(GATE_LOG_PATH)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
+    except Exception as exc:  # pragma: no cover - 账本损坏不应阻断提交
+        logger.warning("出闸记录写入失败（提交照常继续）: %s", exc)
+
+
+def _record_gate_outcome(verdict: "QualityVerdict") -> None:
+    """把一次判定落到出闸账本。"""
+    metrics = dict(verdict.metrics or {})
+    _write_gate_row({
+        "ok": bool(verdict.ok),
+        "code": str(verdict.code or ""),
+        "repo": str(metrics.get("repo") or ""),
+        "kind": str(metrics.get("kind") or ""),
+        "path": str(metrics.get("path") or ""),
+        "reasons": [str(r) for r in (verdict.reasons or [])],
+        "metrics": metrics,
+        "at": datetime.now(timezone.utc).isoformat(),
+    })
+
+
+def gate_log_summary(path: Optional[Path] = None) -> Dict[str, Any]:
+    """把出闸账本聚合成过闸率与判定码分布（不查网络、不改账本）。
+
+    ``pass_rate`` 的分母是所有尝试（含被挡），空账本返回 ``None``：
+    没有数据 != 零过闸率。
+    """
+    target = Path(path) if path is not None else Path(GATE_LOG_PATH)
+    attempts = 0
+    passed = 0
+    codes: Dict[str, int] = {}
+    by_repo: Dict[str, int] = {}
+    try:
+        lines = target.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        attempts += 1
+        if row.get("ok") is True:
+            passed += 1
+        else:
+            code = str(row.get("code") or "unknown")
+            codes[code] = codes.get(code, 0) + 1
+        repo = str(row.get("repo") or "")
+        if repo:
+            by_repo[repo] = by_repo.get(repo, 0) + 1
+    return {
+        "attempts": attempts,
+        "passed": passed,
+        "blocked": attempts - passed,
+        "pass_rate": (passed / attempts) if attempts else None,
+        "codes": codes,
+        "by_repo": by_repo,
+    }
 
 
 def _load_pr_thresholds() -> Dict[str, int]:
@@ -352,7 +441,10 @@ def check_candidate(
     if gate_code:
         # 仓库级拦截优先：先别碰这个仓库，再看改动本身的问题。
         code = gate_code
-    return QualityVerdict(ok=not reasons, code=code, reasons=reasons, metrics=metrics)
+    verdict = QualityVerdict(ok=not reasons, code=code, reasons=reasons, metrics=metrics)
+    # 过闸与被挡都记：这是「过闸候选率」的分子与分母，也是判断闸门收放是否误杀的唯一凭据。
+    _record_gate_outcome(verdict)
+    return verdict
 
 
 def _primary_code(reasons: List[str], kind: str) -> str:
@@ -428,4 +520,7 @@ __all__ = [
     "DEFAULT_MAX_CHANGED_LINES",
     "HIGH_VALUE_ALT_STARS",
     "HIGH_VALUE_ALT_TYPOS",
+    "GATE_LOG_PATH",
+    "GATE_LOG_ENABLED",
+    "gate_log_summary",
 ]

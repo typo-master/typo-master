@@ -175,6 +175,13 @@ def parse_args():
     )
     backfill_parser.add_argument("--limit", type=int, default=50, help="本次最多补多少条")
 
+    gate_log_parser = subparsers.add_parser(
+        "gate-log",
+        help="看过闸候选率：每次提交尝试的过闸/被挡分布与判定码",
+    )
+    gate_log_parser.add_argument("--path", default="", help="账本路径（缺省 data/gate_log.jsonl）")
+    gate_log_parser.add_argument("--json", action="store_true", help="输出原始 JSON")
+
     quality_parser = subparsers.add_parser("check-pr", help="干跑 PR 质量闸门，判断这次改动会不会被拒")
     quality_parser.add_argument("--kind", default="typo", help="typo/bug/security/issue/translation")
     quality_parser.add_argument("--repo", required=False, default="", help="owner/repo")
@@ -393,6 +400,30 @@ async def run_backfill_prs_command(args):
     return result
 
 
+async def run_gate_log_command(args):
+    """过闸候选率：分母是所有提交尝试，被挡的同样计入。"""
+    from src.web3_typo_hunter.core.pr_quality import gate_log_summary
+
+    summary = gate_log_summary(Path(args.path) if getattr(args, "path", "") else None)
+    if getattr(args, "json", False):
+        logger.info(json.dumps(summary, ensure_ascii=False))
+        return summary
+    rate = summary["pass_rate"]
+    logger.info(
+        "出闸记录：%d 次尝试，过闸 %d，被挡 %d，过闸率 %s",
+        summary["attempts"], summary["passed"], summary["blocked"],
+        "未知（还没有尝试）" if rate is None else f"{rate * 100:.1f}%",
+    )
+    if summary["codes"]:
+        logger.info("判定码分布：")
+        for code, count in sorted(summary["codes"].items(), key=lambda kv: (-kv[1], kv[0])):
+            logger.info("  %s × %d", code, count)
+    if summary["by_repo"]:
+        top = sorted(summary["by_repo"].items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+        logger.info("尝试最多的仓库：%s", "，".join(f"{r}×{c}" for r, c in top))
+    return summary
+
+
 async def run_block_repo_command(args):
     """屏蔽一个仓库/组织：之后分析阶段即跳过。"""
     from src.web3_typo_hunter.core.repo_blocklist import block
@@ -523,6 +554,8 @@ async def main_async():
         await run_metrics_command(args)
     elif args.command == "backfill-prs":
         await run_backfill_prs_command(args)
+    elif args.command == "gate-log":
+        await run_gate_log_command(args)
     else:
         logger.error(f"未知命令: {args.command}")
 

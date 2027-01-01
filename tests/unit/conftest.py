@@ -6,6 +6,23 @@ import pytest
 from unittest.mock import MagicMock, patch
 
 
+@pytest.fixture(autouse=True)
+def _never_write_real_ledgers(tmp_path, monkeypatch):
+    """任何单测都不得往仓库里的 data/ 写账本。
+
+    出闸记录（``pr_quality.GATE_LOG_PATH``）挂在 ``check_candidate`` 上，而
+    ``check_candidate`` 被几十条既有测试调用；没有这条守卫，跑一次测试就会把
+    假候选混进真实的过闸率统计里。
+    """
+    try:
+        from src.web3_typo_hunter.core import pr_quality
+    except Exception:  # pragma: no cover - 模块不可导入时跳过
+        yield
+        return
+    monkeypatch.setattr(pr_quality, "GATE_LOG_PATH", tmp_path / "gate_log.jsonl", raising=False)
+    yield
+
+
 @pytest.fixture
 def mock_mysql_storage():
     """Mock MySQLStorage for unit tests."""
