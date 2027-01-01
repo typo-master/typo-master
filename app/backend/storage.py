@@ -113,10 +113,15 @@ class MySQLStorage:
                       updated_at DATETIME(6) NOT NULL,
                       result_json LONGTEXT NULL,
                       error_text LONGTEXT NULL,
-                      INDEX idx_workflow_tasks_updated_at (updated_at)
+                      user_id VARCHAR(64) NULL,
+                      kind VARCHAR(32) NULL,
+                      INDEX idx_workflow_tasks_updated_at (updated_at),
+                      INDEX idx_workflow_tasks_user (user_id),
+                      INDEX idx_workflow_tasks_kind (kind)
                     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
                     """
                 )
+                self._ensure_workflow_attribution_columns(cursor)
                 cursor.execute(
                     """
                     CREATE TABLE IF NOT EXISTS users (
@@ -226,6 +231,22 @@ class MySQLStorage:
         for column, ddl in additions.items():
             if column not in existing:
                 cursor.execute(f"ALTER TABLE github_accounts ADD COLUMN {column} {ddl}")
+
+    @staticmethod
+    def _ensure_workflow_attribution_columns(cursor) -> None:
+        """补 ``workflow_tasks.user_id`` / ``kind``（幂等）。
+
+        审计 2027-01-01 §6：表里没有归属列，产出无法按用户或工作类型统计。
+        两列都**可空且不回填**——历史行就是没人、类型未知，编造归属比缺列更糟。
+        """
+        cursor.execute(
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'workflow_tasks'"
+        )
+        existing = {row["COLUMN_NAME"] for row in cursor.fetchall()}
+        for column, ddl in (("user_id", "VARCHAR(64) NULL"), ("kind", "VARCHAR(32) NULL")):
+            if column not in existing:
+                cursor.execute(f"ALTER TABLE workflow_tasks ADD COLUMN {column} {ddl}")
 
     @staticmethod
     def _ensure_active_account_column(cursor) -> None:
@@ -521,6 +542,8 @@ class MySQLStorage:
         updated_at: str,
         result: Optional[Dict[str, Any]] = None,
         error: Optional[str] = None,
+        user_id: Optional[str] = None,
+        kind: Optional[str] = None,
     ) -> None:
         conn = self._connect()
         try:
@@ -528,9 +551,10 @@ class MySQLStorage:
                 cursor.execute(
                     """
                     INSERT INTO workflow_tasks (
-                      task_id, status, created_at, updated_at, result_json, error_text
+                      task_id, status, created_at, updated_at, result_json, error_text,
+                      user_id, kind
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
                         task_id,
@@ -539,6 +563,8 @@ class MySQLStorage:
                         self._iso_to_mysql_datetime(updated_at),
                         self._dump_json(result),
                         error,
+                        (user_id or None),
+                        (kind or None),
                     ),
                 )
             conn.commit()
@@ -585,7 +611,8 @@ class MySQLStorage:
             with conn.cursor() as cursor:
                 cursor.execute(
                     """
-                    SELECT task_id, status, created_at, updated_at, result_json, error_text
+                    SELECT task_id, status, created_at, updated_at, result_json, error_text,
+                           user_id, kind
                     FROM workflow_tasks
                     WHERE task_id = %s
                     LIMIT 1
@@ -603,6 +630,9 @@ class MySQLStorage:
                     "updated_at": self._mysql_datetime_to_iso(row["updated_at"]),
                     "result": self._load_json(row.get("result_json")),
                     "error": row.get("error_text"),
+                    # 归属列：历史行 / 旧表没有这两列时为 None，如实留空。
+                    "user_id": row.get("user_id"),
+                    "kind": row.get("kind"),
                 }
         finally:
             conn.close()

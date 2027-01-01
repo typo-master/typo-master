@@ -228,7 +228,9 @@ class TestMySQLStorage:
         now = datetime.utcnow()
         result = MySQLStorage._mysql_datetime_to_iso(now)
         assert isinstance(result, str)
-        assert "2024" in result or "2025" in result or "2026" in result
+        # Compare against the year of the input, not a hardcoded one: the old
+        # 2024/2025/2026 triple passed only until the clock rolled over.
+        assert str(now.year) in result
 
     def test_dump_json(self, storage):
         """Test JSON dumping."""

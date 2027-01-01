@@ -140,6 +140,10 @@ class WorkflowTaskResponse(BaseModel):
     updated_at: str
     result: Optional[Dict[str, Any]] = None
     error: Optional[str] = None
+    # 归属（审计 2027-01-01 §6）：谁提的、属于哪类工作。列是后加的，
+    # 历史行为 None —— 不知道就不猜。
+    user_id: Optional[str] = None
+    kind: Optional[str] = None
 
 
 # Skills an anonymous caller may still execute: introspection only, no repo
@@ -1252,6 +1256,10 @@ async def run_workflow(
 
     task_id = str(uuid.uuid4())
     created_at = utc_now_iso()
+    # Attribution is fixed at creation time (§6 观测缺口): who ran it, what kind.
+    # The response carries it too, so a caller that never polls still sees it.
+    task_user_id = current_user["user_id"]
+    task_kind = _workflow_kind(request.workflow, request.create_pr)
     async with _task_lock:
         await asyncio.to_thread(
             _storage.create_workflow_task,
@@ -1261,6 +1269,8 @@ async def run_workflow(
             created_at,
             None,
             None,
+            user_id=task_user_id,
+            kind=task_kind,
         )
 
     asyncio.create_task(_execute_workflow_task(task_id, request))
@@ -1271,6 +1281,8 @@ async def run_workflow(
         updated_at=created_at,
         result=None,
         error=None,
+        user_id=task_user_id,
+        kind=task_kind,
     )
 
 
@@ -1368,11 +1380,18 @@ async def confirm_github_goal(plan_id: str, request: GoalConfirmRequest) -> Work
     )
     task_id = str(uuid.uuid4())
     created_at = utc_now_iso()
+    task_user_id = current_user["user_id"] if current_user else None
+    task_kind = _workflow_kind(workflow_request.workflow, workflow_request.create_pr)
     async with _task_lock:
-        await asyncio.to_thread(_storage.create_workflow_task, task_id, "queued", created_at, created_at, None, None)
+        await asyncio.to_thread(
+            _storage.create_workflow_task, task_id, "queued", created_at, created_at, None, None,
+            user_id=task_user_id,
+            kind=task_kind,
+        )
     asyncio.create_task(_execute_workflow_task(task_id, workflow_request))
     return WorkflowTaskResponse(task_id=task_id, status="queued", created_at=created_at,
-                                updated_at=created_at, result=None, error=None)
+                                updated_at=created_at, result=None, error=None,
+                                user_id=task_user_id, kind=task_kind)
 
 
 @app.post("/api/v1/skills/execute", response_model=SkillExecuteResponse)
@@ -1475,6 +1494,25 @@ async def _execute_workflow_task(task_id: str, request: RunWorkflowRequest) -> N
         )
 
 
+#: 「工作类型」的取值 —— 与 ``web3_typo_hunter`` 的 kinds 对齐，便于按类型
+#: 统计产出（typo / bug / security / issue / translation / repo_analysis）。
+def _workflow_kind(workflow: str, create_pr: bool) -> str:
+    """把一次工作流折算成可统计的工作类型。
+
+    只在**创建时**写一次：验收口径要能回答「哪类工作、被谁跑的」，而不是
+    每改一次状态就换一个类型。``create_pr=False`` 一律是分析；开了 PR 的按
+    工作流名区分，未知工作流回落到 ``analysis``，绝不编造类型。
+    """
+    if not create_pr:
+        return "repo_analysis"
+    name = (workflow or "").strip().lower()
+    if name == "single_project":
+        return "typo"
+    if name == "batch_projects":
+        return "batch"
+    return "analysis"
+
+
 def _serialize_task(task_id: str, task: Dict[str, Any]) -> WorkflowTaskResponse:
     result = task.get("result")
     error = task.get("error")
@@ -1485,6 +1523,8 @@ def _serialize_task(task_id: str, task: Dict[str, Any]) -> WorkflowTaskResponse:
         updated_at=str(task.get("updated_at", utc_now_iso())),
         result=result if isinstance(result, dict) else None,
         error=str(error) if error is not None else None,
+        user_id=(str(task["user_id"]) if task.get("user_id") else None),
+        kind=(str(task["kind"]) if task.get("kind") else None),
     )
 
 

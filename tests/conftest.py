@@ -175,7 +175,10 @@ class MemoryStorageMock:
             "created_at": created_at,
         })
 
-    def create_workflow_task(self, task_id: str, status: str, created_at: str, updated_at: str, result=None, error=None) -> None:
+    def create_workflow_task(
+        self, task_id: str, status: str, created_at: str, updated_at: str,
+        result=None, error=None, user_id=None, kind=None,
+    ) -> None:
         self._workflow_tasks[task_id] = {
             "task_id": task_id,
             "status": status,
@@ -183,6 +186,9 @@ class MemoryStorageMock:
             "updated_at": updated_at,
             "result": result,
             "error": error,
+            # 归属列与真实 MySQLStorage 同形：未传就是 None（审计 2027-01-01 §6）。
+            "user_id": user_id,
+            "kind": kind,
         }
 
     def update_workflow_task(self, task_id: str, status: str, updated_at: str, result=None, error=None) -> None:
